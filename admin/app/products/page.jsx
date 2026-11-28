@@ -1194,8 +1194,17 @@ function ProductsContent() {
 
     try {
       setSaving(true);
+      const cleanGallery = Array.isArray(formData.gallery)
+        ? formData.gallery.filter((u) => u && typeof u === 'string')
+        : [];
+      const cleanImage = (formData.image && cleanGallery.includes(formData.image))
+        ? formData.image
+        : (cleanGallery[0] || formData.image || '');
+
       const payload = {
         ...formData,
+        image: cleanImage,
+        gallery: cleanGallery,
         color: formData.color || '',
         colorHex: formData.colorHex || '',
         linkedColorways: Array.isArray(formData.linkedColorways)

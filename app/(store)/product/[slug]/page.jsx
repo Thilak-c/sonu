@@ -3,6 +3,9 @@ import { getProductById, getAllProducts } from '@/lib/products';
 import ProductDetailClient from '@/components/product/ProductDetailClient';
 import GrowingCollectionNote from '@/components/common/GrowingCollectionNote';
 
+export const dynamic = 'force-dynamic';
+export const revalidate = 0;
+
 export async function generateStaticParams() {
   const products = await getAllProducts();
   return products.map((p) => ({

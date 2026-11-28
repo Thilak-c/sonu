@@ -541,11 +541,36 @@ export default function ProductDetailClient({ product: initialProduct, initialCa
     );
   }
 
-  // Image collection
-  const productImages = [
-    product.image || product.mainImage,
-    ...(product.gallery || product.otherImages || []),
-  ].filter(Boolean);
+  // Exact ordered product images respecting admin gallery order and deletions
+  const productImages = useMemo(() => {
+    const rawGallery = Array.isArray(product.gallery) && product.gallery.length > 0
+      ? product.gallery
+      : (Array.isArray(product.otherImages) && product.otherImages.length > 0
+          ? product.otherImages
+          : (Array.isArray(product.images) && product.images.length > 0 ? product.images : []));
+
+    const cover = product.image || product.mainImage;
+
+    let list = [];
+    if (rawGallery.length > 0) {
+      // Use exact gallery array order as set in admin
+      list = [...rawGallery];
+      // If cover image exists and is somehow not present in gallery, ensure it's in list
+      if (cover && !list.includes(cover)) {
+        list.unshift(cover);
+      }
+    } else if (cover) {
+      list = [cover];
+    }
+
+    // Filter valid URLs and deduplicate while strictly preserving order
+    const seen = new Set();
+    return list.filter((url) => {
+      if (!url || typeof url !== 'string' || seen.has(url)) return false;
+      seen.add(url);
+      return true;
+    });
+  }, [product.gallery, product.otherImages, product.images, product.image, product.mainImage]);
 
   const activeImage = productImages[currentImageIndex] || productImages[0];
 
@@ -559,37 +584,78 @@ export default function ProductDetailClient({ product: initialProduct, initialCa
       ? product.availableSizes
       : ['UK 3', 'UK 4', 'UK 5', 'UK 6', 'UK 7', 'UK 8', 'UK 9'];
 
-  const swatches = (() => {
-    const rawLinks = Array.isArray(product.linkedColorways) && product.linkedColorways.length > 0
-      ? product.linkedColorways
-      : (Array.isArray(product.colorways) ? product.colorways : []);
+  // Bidirectional & Cluster Relationship Resolution for Colorway Swatches
+  const swatches = useMemo(() => {
+    if (!product) return [];
 
-    if (!rawLinks || rawLinks.length === 0) {
-      return [];
-    }
+    const currentSlug = String(product.slug || product.id || product._id || '');
+    const currentId = String(product.id || product.slug || '');
+    const currentMongoId = product._id ? String(product._id) : '';
 
-    const currentKey = product.slug || product.id;
-    const linkedSlugs = new Set(
-      rawLinks
+    // 1. Slugs explicitly declared on this product
+    const explicitLinks = new Set(
+      [
+        ...(Array.isArray(product.linkedColorways) ? product.linkedColorways : []),
+        ...(Array.isArray(product.colorways) ? product.colorways : []),
+      ]
         .map((item) => (typeof item === 'string' ? item : item?.slug || item?.id))
-        .filter((val) => Boolean(val) && val !== currentKey)
+        .filter(Boolean)
     );
 
-    if (linkedSlugs.size === 0) {
-      return [];
-    }
+    // 2. Discover all connected siblings across allCatalog:
+    // A product P is a sibling if:
+    // - P is explicitly listed in this product's links, OR
+    // - P's linkedColorways / colorways includes this product's slug/id, OR
+    // - P and this product share common linked colorways
+    const siblings = (allCatalog || []).filter((p) => {
+      const pSlug = String(p.slug || p.id || p._id || '');
+      const pId = String(p.id || p.slug || '');
+      const pMongoId = p._id ? String(p._id) : '';
 
-    const matchedSiblings = (allCatalog || []).filter((p) => {
-      const pKey = p.slug || p.id;
-      return linkedSlugs.has(pKey) || linkedSlugs.has(String(p._id));
+      // Don't duplicate self
+      if (pSlug === currentSlug || (currentMongoId && pMongoId === currentMongoId)) {
+        return false;
+      }
+
+      // Forward link: this product explicitly links to p
+      if (explicitLinks.has(pSlug) || explicitLinks.has(pId) || (pMongoId && explicitLinks.has(pMongoId))) {
+        return true;
+      }
+
+      // Reverse link: p explicitly links to this product
+      const pLinks = [
+        ...(Array.isArray(p.linkedColorways) ? p.linkedColorways : []),
+        ...(Array.isArray(p.colorways) ? p.colorways : []),
+      ].map((item) => (typeof item === 'string' ? item : item?.slug || item?.id));
+
+      if (pLinks.includes(currentSlug) || pLinks.includes(currentId) || (currentMongoId && pLinks.includes(currentMongoId))) {
+        return true;
+      }
+
+      // Shared sibling link: p links to something this product links to
+      if (explicitLinks.size > 0 && pLinks.some((l) => explicitLinks.has(l))) {
+        return true;
+      }
+
+      return false;
     });
 
-    if (matchedSiblings.length === 0) {
+    if (siblings.length === 0) {
       return [];
     }
 
-    return [product, ...matchedSiblings];
-  })();
+    // Return the full family: current product + all siblings, deduplicated
+    const familyMap = new Map();
+    familyMap.set(currentSlug, product);
+    for (const sib of siblings) {
+      const sKey = String(sib.slug || sib.id || sib._id);
+      if (!familyMap.has(sKey)) {
+        familyMap.set(sKey, sib);
+      }
+    }
+
+    return Array.from(familyMap.values());
+  }, [product, allCatalog]);
 
   return (
     <div className="w-full bg-white select-none font-['Helvetica_Now_Text',sans-serif] text-[#111111] pb-20 overflow-x-hidden">

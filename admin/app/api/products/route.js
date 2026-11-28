@@ -155,6 +155,18 @@ export async function POST(request) {
 
     await db.collection('products').insertOne(newProduct);
 
+    // Bidirectional sync for newly created product's linked colorways
+    if (Array.isArray(newProduct.linkedColorways) && newProduct.linkedColorways.length > 0) {
+      for (const siblingSlug of newProduct.linkedColorways) {
+        if (siblingSlug && siblingSlug !== cleanSlug) {
+          await db.collection('products').updateOne(
+            { $or: [{ slug: siblingSlug }, { id: siblingSlug }] },
+            { $addToSet: { linkedColorways: cleanSlug, colorways: cleanSlug } }
+          );
+        }
+      }
+    }
+
     return NextResponse.json({ success: true, product: newProduct });
   } catch (error) {
     console.error('[Admin Products POST Error]:', error);
@@ -242,22 +254,49 @@ export async function PATCH(request) {
       }
     }
 
+    // Image and gallery ordering/deletion integrity
+    if (Array.isArray(updates.gallery)) {
+      updates.gallery = updates.gallery.filter((u) => u && typeof u === 'string');
+      // If cover image is missing or was deleted from gallery, use the first gallery image
+      if (!updates.image || !updates.gallery.includes(updates.image)) {
+        updates.image = updates.gallery[0] || '';
+      }
+      updates.mainImage = updates.image;
+      updates.otherImages = updates.gallery;
+    } else if (updates.image) {
+      updates.mainImage = updates.image;
+    }
+
     updates.updatedAt = new Date();
 
     if (Array.isArray(updates.linkedColorways) || Array.isArray(updates.colorways)) {
       const linked = Array.isArray(updates.linkedColorways) ? updates.linkedColorways : updates.colorways;
-      updates.linkedColorways = linked;
-      updates.colorways = linked;
+      const cleanLinked = linked.filter((s) => s && s !== slug);
+      updates.linkedColorways = cleanLinked;
+      updates.colorways = cleanLinked;
 
-      // Bidirectional sync: link back to this product on siblings
-      for (const siblingSlug of linked) {
-        if (siblingSlug && siblingSlug !== slug) {
-          await db.collection('products').updateOne(
-            { $or: [{ slug: siblingSlug }, { id: siblingSlug }] },
-            { $addToSet: { linkedColorways: slug, colorways: slug } }
-          );
-        }
+      // 1. Bidirectional sync: link back to this product on all current siblings
+      for (const siblingSlug of cleanLinked) {
+        await db.collection('products').updateOne(
+          { $or: [{ slug: siblingSlug }, { id: siblingSlug }] },
+          { $addToSet: { linkedColorways: slug, colorways: slug } }
+        );
       }
+
+      // 2. Remove bidirectional link from any sibling that was unlinked
+      await db.collection('products').updateMany(
+        {
+          slug: { $nin: [...cleanLinked, slug] },
+          id: { $nin: [...cleanLinked, slug] },
+          $or: [
+            { linkedColorways: slug },
+            { colorways: slug },
+          ],
+        },
+        {
+          $pull: { linkedColorways: slug, colorways: slug }
+        }
+      );
     }
 
     const result = await db.collection('products').updateOne(
@@ -314,6 +353,12 @@ export async function DELETE(request) {
     const result = await db.collection('products').deleteOne({
       $or: [{ slug }, { id: slug }],
     });
+
+    // Remove deleted product from all siblings' colorways
+    await db.collection('products').updateMany(
+      { $or: [{ linkedColorways: slug }, { colorways: slug }] },
+      { $pull: { linkedColorways: slug, colorways: slug } }
+    );
 
     if (result.deletedCount === 0) {
       return NextResponse.json({ error: 'Product not found' }, { status: 404 });
