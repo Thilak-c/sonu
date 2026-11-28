@@ -12,7 +12,8 @@ const nextConfig = {
   },
   experimental: {
     serverActions: {
-      allowedOrigins: ['*.trycloudflare.com'],
+      allowedOrigins: ['*.trycloudflare.com', '187.127.188.196', 'sonushoe.in', 'manage.sonushoe.in'],
+      bodySizeLimit: '50mb',
     },
   },
   async headers() {
