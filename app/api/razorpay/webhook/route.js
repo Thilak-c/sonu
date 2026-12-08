@@ -1,8 +1,7 @@
 import { NextResponse } from 'next/server';
 import { initDb } from '@/lib/mongodb';
-import { createShiprocketOrder } from '@/lib/shiprocket';
-import { sendOrderConfirmationEmail } from '@/lib/email';
 import { verifyWebhookSignature, getRazorpayCredentials, captureRazorpayPayment } from '@/lib/razorpay';
+import { confirmOrderFromRazorpay } from '@/lib/order-confirmation';
 
 export const dynamic = 'force-dynamic';
 
@@ -11,26 +10,30 @@ export async function POST(request) {
     const rawBody = await request.text();
     const signature = request.headers.get('x-razorpay-signature');
 
-    let webhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
-    if (!webhookSecret) {
-      try {
-        const creds = getRazorpayCredentials();
-        webhookSecret = creds.keySecret;
-      } catch (e) {
-        // Fallback
-      }
+    const envSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+    let keySecret = '';
+    let credsMode = 'live';
+    try {
+      const creds = getRazorpayCredentials();
+      keySecret = creds.keySecret;
+      credsMode = creds.mode;
+    } catch (e) {
+      // Fallback
     }
 
+    const candidateSecrets = [envSecret, keySecret].filter(Boolean);
+
     // 1. Strict Cryptographic Signature Verification
-    if (signature && webhookSecret) {
-      const isValid = verifyWebhookSignature(rawBody, signature, webhookSecret);
+    if (!signature) {
+      console.warn('[Razorpay Webhook] Request received without x-razorpay-signature header');
+      return NextResponse.json({ error: 'Missing x-razorpay-signature header' }, { status: 400 });
+    }
+    if (candidateSecrets.length > 0) {
+      const isValid = candidateSecrets.some((sec) => verifyWebhookSignature(rawBody, signature, sec));
       if (!isValid) {
         console.warn('[Razorpay Webhook] Invalid signature received from IP');
         return NextResponse.json({ error: 'Invalid webhook signature' }, { status: 400 });
       }
-    } else if (!signature) {
-      console.warn('[Razorpay Webhook] Request received without x-razorpay-signature header');
-      return NextResponse.json({ error: 'Missing x-razorpay-signature header' }, { status: 400 });
     }
 
     const event = JSON.parse(rawBody);
@@ -75,90 +78,19 @@ export async function POST(request) {
           ],
         });
 
-        if (existingOrder) {
-          const isPartial = existingOrder.payment?.method === 'partial_cod';
-          const newPaymentStatus = isPartial ? 'PARTIALLY_PAID' : 'PAID';
-
-          // If order is not yet confirmed (e.g., customer closed tab before redirect), confirm it now!
-          const isNotConfirmed = existingOrder.status !== 'CONFIRMED';
-          const updateData = {
-            'payment.status': newPaymentStatus,
-            'payment.razorpayPaymentId': razorpayPaymentId,
-            'payment.amountCaptured': amountCollected || existingOrder.totalAmount,
-            'payment.acquirerRrn': paymentEntity?.acquirer_data?.rrn || paymentEntity?.acquirer_data?.upi_transaction_id || null,
-            'payment.methodDetails': {
-              instrument: paymentEntity?.method,
-              vpa: paymentEntity?.vpa || paymentEntity?.upi?.vpa || null,
-              bank: paymentEntity?.bank || null,
-              wallet: paymentEntity?.wallet || null,
-              card: paymentEntity?.card || null,
-            },
-            updatedAt: new Date(),
-          };
-
-          if (isNotConfirmed) {
-            updateData.status = 'CONFIRMED';
-            updateData.fulfillmentStatus = 'unfulfilled';
-            updateData.placedAt = existingOrder.placedAt || new Date().toISOString();
-          }
-
-          const historyEntry = {
-            event: 'WEBHOOK_PAYMENT_CAPTURED',
-            status: newPaymentStatus,
-            amount: amountCollected,
-            razorpayPaymentId,
-            razorpayOrderId,
-            rrn: updateData['payment.acquirerRrn'],
-            timestamp: new Date(),
+        if (existingOrder && paymentEntity) {
+          paymentEntity.gatewayMode = paymentEntity.gatewayMode || existingOrder.payment?.gatewayMode || credsMode;
+          const result = await confirmOrderFromRazorpay({
+            db,
+            order: existingOrder,
+            paymentEntity,
+            eventSource: 'WEBHOOK_PAYMENT_CAPTURED',
             note: `Payment verified and recorded via Razorpay Webhook [${eventName}]`,
-          };
-
-          await db.collection('orders').updateOne(
-            { _id: existingOrder._id },
-            {
-              $set: updateData,
-              $push: { paymentHistory: historyEntry },
-            }
-          );
+          });
 
           console.log(
-            `[Razorpay Webhook] Order ${existingOrder.orderId} synced with payment ${razorpayPaymentId}. Status: ${newPaymentStatus}`
+            `[Razorpay Webhook] Order ${existingOrder.orderId} synced with payment ${razorpayPaymentId}. Confirmed: ${result.confirmed}`
           );
-
-          // Push to Shiprocket if not yet pushed
-          if (!existingOrder.shiprocket?.orderId) {
-            try {
-              const fullOrder = { ...existingOrder, ...updateData };
-              const shipRes = await createShiprocketOrder(fullOrder);
-              await db.collection('orders').updateOne(
-                { _id: existingOrder._id },
-                {
-                  $set: {
-                    shiprocket: {
-                      orderId: shipRes.order_id,
-                      shipmentId: shipRes.shipment_id,
-                      status: shipRes.status || 'NEW',
-                      awbCode: shipRes.awb_code || null,
-                      courierName: shipRes.courier_name || null,
-                      createdAt: new Date(),
-                    },
-                  },
-                }
-              );
-              console.log(`[Razorpay Webhook] Shiprocket order auto-created: ${shipRes.shipment_id}`);
-            } catch (srErr) {
-              console.warn('[Razorpay Webhook] Auto-Shiprocket error:', srErr.message);
-            }
-          }
-
-          // Send confirmation email if newly confirmed
-          if (isNotConfirmed && existingOrder.customer?.email) {
-            try {
-              await sendOrderConfirmationEmail({ ...existingOrder, ...updateData });
-            } catch (mailErr) {
-              console.warn('[Razorpay Webhook] Confirmation email error:', mailErr.message);
-            }
-          }
         } else {
           console.warn(`[Razorpay Webhook] Received ${eventName} for unknown Razorpay Order ID: ${razorpayOrderId}`);
         }

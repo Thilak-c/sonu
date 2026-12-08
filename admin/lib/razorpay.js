@@ -175,6 +175,35 @@ export async function fetchRazorpayOrderPayments(orderId) {
 }
 
 /**
+ * Capture an authorized Razorpay payment
+ */
+export async function captureRazorpayPayment(paymentId, amountInPaise, currency = 'INR', preferredMode = null) {
+  const creds = getRazorpayCredentials(preferredMode);
+  const res = await fetch(`https://api.razorpay.com/v1/payments/${paymentId}/capture`, {
+    method: 'POST',
+    headers: {
+      Authorization: creds.authHeader,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      amount: Math.round(Number(amountInPaise)),
+      currency,
+    }),
+  });
+
+  const data = await res.json();
+  if (!res.ok && data.error?.description?.includes('does not exist') && creds.testCredentials && preferredMode !== 'test') {
+    return captureRazorpayPayment(paymentId, amountInPaise, currency, 'test');
+  }
+
+  if (!res.ok) {
+    throw new Error(data.error?.description || `Failed to capture payment ${paymentId}`);
+  }
+
+  return data;
+}
+
+/**
  * Verify & Recheck Payment status directly with Razorpay API
  */
 export async function recheckRazorpayPayment(paymentId, expectedAmountInPaise, orderId) {

@@ -2,6 +2,7 @@ import React from 'react';
 import { getDb, initDb } from '@/lib/mongodb';
 import { ObjectId } from 'mongodb';
 import OrderTrackingClient from '@/components/order/OrderTrackingClient';
+import { reconcilePendingOrderWithRazorpay } from '@/lib/order-confirmation';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -50,6 +51,9 @@ async function getOrder(orderId) {
     }
 
     if (!order) return null;
+
+    const reconciled = await reconcilePendingOrderWithRazorpay(db, order, 'SSR_ORDER_PAGE_RECONCILE');
+    order = reconciled.order || order;
 
     // Serialize MongoDB objects (ObjectId, Date) for Server Component -> Client Component boundary
     return JSON.parse(JSON.stringify(order));

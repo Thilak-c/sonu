@@ -12,10 +12,12 @@ export async function GET(request) {
     const query = searchParams.get('q');
 
     const db = await initDb();
-    const filter = {
-      // Exclude abandoned checkout payment drafts
-      'payment.status': { $ne: 'PENDING_PAYMENT' },
-    };
+    const filter = {};
+
+    // Exclude abandoned checkout payment drafts unless admin explicitly searches by query or requests them
+    if (!query && status !== 'pending_payment') {
+      filter['payment.status'] = { $ne: 'PENDING_PAYMENT' };
+    }
 
     if (status && status !== 'all') {
       if (status === 'pending') {

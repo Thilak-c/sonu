@@ -487,6 +487,39 @@ export default function CheckoutPage() {
       }
       const displayContact = (phone || address.mobile || '').replace(/\D/g, '').slice(-10);
       const placedOrderId = `SONU-IN-${Math.floor(100000 + Math.random() * 900000)}`;
+      const structuredAddress = {
+        ...address,
+        name: displayName,
+        mobile: displayContact || address.mobile || '',
+        email: (address.email || '').toLowerCase().trim(),
+      };
+
+      let isFinalized = false;
+      let visibilityCleanup = null;
+
+      const finalizeOrderSuccess = (confirmedData) => {
+        if (isFinalized) return;
+        isFinalized = true;
+        if (visibilityCleanup) {
+          visibilityCleanup();
+          visibilityCleanup = null;
+        }
+        try {
+          const pastOrders = JSON.parse(localStorage.getItem('sonu_orders') || '[]');
+          const filtered = pastOrders.filter((o) => o?.orderId !== confirmedData.orderId);
+          filtered.unshift(confirmedData);
+          localStorage.setItem('sonu_orders', JSON.stringify(filtered));
+        } catch (err) {
+          // ignore
+        }
+
+        setConfirmedOrder(confirmedData);
+        clearCart();
+        setIsPlacingOrder(false);
+        setCheckoutStep('confirmation');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        router.push(`/order/${confirmedData.orderId}`);
+      };
 
       // 1. Direct Full Cash on Delivery (no Razorpay required)
       if (paymentMethod === 'full_cod') {
@@ -497,7 +530,7 @@ export default function CheckoutPage() {
           razorpaySignature: null,
           items: [...cartItems],
           totalAmount: totalOrderAmount,
-          address: { ...address },
+          address: structuredAddress,
           paymentMethod: 'full_cod',
           advancePaid: 0,
           balanceDue: totalOrderAmount,
@@ -517,20 +550,7 @@ export default function CheckoutPage() {
           throw new Error(errData.error || 'Failed to place COD order');
         }
 
-        try {
-          const pastOrders = JSON.parse(localStorage.getItem('sonu_orders') || '[]');
-          pastOrders.unshift(confirmedData);
-          localStorage.setItem('sonu_orders', JSON.stringify(pastOrders));
-        } catch (err) {
-          // ignore
-        }
-
-        setConfirmedOrder(confirmedData);
-        clearCart();
-        setIsPlacingOrder(false);
-        setCheckoutStep('confirmation');
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-        router.push(`/order/${placedOrderId}`);
+        finalizeOrderSuccess(confirmedData);
         return;
       }
 
@@ -544,13 +564,21 @@ export default function CheckoutPage() {
 
       const isPartialCod = paymentMethod === 'partial_cod';
       const amountToPay = isPartialCod ? advanceDepositAmount : totalOrderAmount;
+      const advancePaidAmt = isPartialCod ? advanceDepositAmount : totalOrderAmount;
+      const balanceDueAmt = isPartialCod ? Math.max(0, totalOrderAmount - advanceDepositAmount) : 0;
 
-      // Create order on backend via Razorpay Orders API & save draft in MongoDB
+      // Create order on backend via Razorpay Orders API & save complete draft in MongoDB
       const res = await fetch('/api/razorpay/create-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           amount: amountToPay,
+          totalOrderAmount,
+          advancePaid: advancePaidAmt,
+          balanceDue: balanceDueAmt,
+          paymentMethod,
+          address: structuredAddress,
+          estimatedDelivery: checkoutSettings.deliveryTimelineText || '3-5 business days',
           items: cartItems,
           orderId: placedOrderId,
           receipt: placedOrderId,
@@ -571,6 +599,49 @@ export default function CheckoutPage() {
         throw new Error(orderData.error || 'Failed to create payment order');
       }
 
+      // Server-side reconciliation check (catches UPI intent payments if modal/callback was interrupted)
+      const checkRecoveredOrder = async () => {
+        if (isFinalized) return true;
+        try {
+          const statusRes = await fetch(`/api/orders?orderId=${encodeURIComponent(placedOrderId)}`, {
+            cache: 'no-store',
+          });
+          if (!statusRes.ok) return false;
+          const statusJson = await statusRes.json();
+          const srvOrder = statusJson?.order;
+          const isPaid =
+            srvOrder?.status === 'CONFIRMED' ||
+            ['PAID', 'PARTIALLY_PAID'].includes(srvOrder?.payment?.status);
+          if (isPaid) {
+            finalizeOrderSuccess({
+              ...srvOrder,
+              orderId: srvOrder.orderId || placedOrderId,
+              razorpayPaymentId: srvOrder.payment?.razorpayPaymentId || null,
+              razorpayOrderId: srvOrder.payment?.razorpayOrderId || orderData.orderId,
+              paymentMethod: srvOrder.payment?.method || paymentMethod,
+              advancePaid: srvOrder.payment?.advancePaid ?? advancePaidAmt,
+              balanceDue: srvOrder.payment?.balanceDue ?? balanceDueAmt,
+              paymentStatus: srvOrder.payment?.status || (isPartialCod ? 'PARTIALLY_PAID' : 'PAID'),
+            });
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      };
+
+      const handleVisibilityReturn = () => {
+        if (document.visibilityState === 'visible' && !isFinalized) {
+          setTimeout(() => {
+            if (!isFinalized) checkRecoveredOrder();
+          }, 1800);
+        }
+      };
+
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleVisibilityReturn);
+        visibilityCleanup = () => document.removeEventListener('visibilitychange', handleVisibilityReturn);
+      }
+
       // Sequence blocks to always show full detailed payment options
       const sequenceMap = {
         card: ['block.cards', 'block.upi', 'block.netbanking', 'block.wallets_emi'],
@@ -584,6 +655,7 @@ export default function CheckoutPage() {
       // Configure and open Razorpay modal with full options
       const razorpayKey = orderData.keyId || process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
       if (!razorpayKey) {
+        if (visibilityCleanup) visibilityCleanup();
         throw new Error('Razorpay public key ID is not configured. Please contact store support.');
       }
 
@@ -644,8 +716,13 @@ export default function CheckoutPage() {
         },
         modal: {
           confirm_close: true,
-          ondismiss: () => {
-            setIsPlacingOrder(false);
+          ondismiss: async () => {
+            // Check server before giving up, in case UPI payment succeeded just before dismissal
+            const recovered = await checkRecoveredOrder();
+            if (!recovered) {
+              if (visibilityCleanup) visibilityCleanup();
+              setIsPlacingOrder(false);
+            }
           },
         },
         handler: async function (response) {
@@ -658,7 +735,7 @@ export default function CheckoutPage() {
               razorpaySignature: response.razorpay_signature,
               items: [...cartItems],
               totalAmount: totalOrderAmount,
-              address: { ...address },
+              address: structuredAddress,
               paymentMethod,
               advancePaid: isPartial ? advanceDepositAmount : totalOrderAmount,
               balanceDue: isPartial ? Math.max(0, totalOrderAmount - advanceDepositAmount) : 0,
@@ -667,36 +744,41 @@ export default function CheckoutPage() {
               estimatedDelivery: checkoutSettings.deliveryTimelineText || '3-5 business days',
             };
 
-            // 1. Save and strictly verify confirmed order on server
-            const orderRes = await fetch('/api/orders', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(confirmedData),
-            });
+            // Save and strictly verify confirmed order on server (with automatic retry for mobile network blips)
+            let orderRes = null;
+            let lastErr = null;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              try {
+                orderRes = await fetch('/api/orders', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(confirmedData),
+                });
+                if (orderRes.ok || orderRes.status === 400) break;
+              } catch (netErr) {
+                lastErr = netErr;
+              }
+              await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+            }
 
-            if (!orderRes.ok) {
-              const errPayload = await orderRes.json().catch(() => ({}));
-              const errMsg = errPayload.error || (Array.isArray(errPayload.details) ? errPayload.details.join('; ') : 'Payment verification failed');
+            if (!orderRes || !orderRes.ok) {
+              // Fall back to server-side order reconciliation before failing
+              const recovered = await checkRecoveredOrder();
+              if (recovered) return;
+
+              const errPayload = orderRes ? await orderRes.json().catch(() => ({})) : {};
+              const errMsg =
+                errPayload.error ||
+                (Array.isArray(errPayload.details) ? errPayload.details.join('; ') : null) ||
+                lastErr?.message ||
+                'Payment verification failed';
               throw new Error(errMsg);
             }
 
-            try {
-              const pastOrders = JSON.parse(localStorage.getItem('sonu_orders') || '[]');
-              pastOrders.unshift(confirmedData);
-              localStorage.setItem('sonu_orders', JSON.stringify(pastOrders));
-            } catch (err) {
-              // ignore
-            }
-
-            setConfirmedOrder(confirmedData);
-            clearCart();
-            setIsPlacingOrder(false);
-            setCheckoutStep('confirmation');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-            // Seamless redirect directly to the live Order Tracking page
-            router.push(`/order/${placedOrderId}`);
+            finalizeOrderSuccess(confirmedData);
           } catch (handlerErr) {
             console.error('[Order Placement Error]:', handlerErr);
+            if (visibilityCleanup) visibilityCleanup();
             setIsPlacingOrder(false);
             alert(`Order confirmation failed: ${handlerErr.message || 'Payment could not be verified'}`);
           }
@@ -705,6 +787,7 @@ export default function CheckoutPage() {
 
       const rzpInstance = new window.Razorpay(options);
       rzpInstance.on('payment.failed', function (response) {
+        if (visibilityCleanup) visibilityCleanup();
         setIsPlacingOrder(false);
         alert(`Payment failed: ${response.error?.description || 'Transaction declined'}`);
       });

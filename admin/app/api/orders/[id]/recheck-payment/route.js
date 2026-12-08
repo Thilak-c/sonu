@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { initDb } from '@/lib/mongodb';
-import { recheckRazorpayPayment, fetchRazorpayOrderPayments, getRazorpayCredentials } from '@/lib/razorpay';
+import { recheckRazorpayPayment, fetchRazorpayOrderPayments, fetchRazorpayPayment } from '@/lib/razorpay';
+import { confirmOrderFromRazorpay } from '@/lib/order-confirmation';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,7 +13,7 @@ export async function POST(request, { params }) {
     }
 
     const db = await initDb();
-    const order = await db.collection('orders').findOne({
+    let order = await db.collection('orders').findOne({
       $or: [{ orderId: id }, { _id: id }],
     });
 
@@ -49,19 +50,31 @@ export async function POST(request, { params }) {
         );
         if (capturedOrAuth) {
           paymentId = capturedOrAuth.id;
-          // Sync discovered payment back to database
-          await db.collection('orders').updateOne(
-            { $or: [{ orderId: id }, { _id: id }] },
-            {
-              $set: {
-                'payment.razorpayPaymentId': paymentId,
-                'payment.status': capturedOrAuth.status === 'captured' ? 'PAID' : 'AUTHORIZED',
-                'payment.method': capturedOrAuth.method || order.payment?.method,
-                'payment.gatewayMode': orderPayments.gatewayMode || 'live',
-                'payment.updatedAt': new Date(),
-              },
-            }
-          );
+          // If order wasn't confirmed yet, run full atomic confirmation + address/total repair + Shiprocket push
+          if (order.status !== 'CONFIRMED' || ['PENDING_PAYMENT', 'PAYMENT_FAILED', 'VERIFICATION_FAILED', 'PENDING'].includes(order.payment?.status)) {
+            capturedOrAuth.gatewayMode = orderPayments.gatewayMode || order.payment?.gatewayMode || 'live';
+            const recRes = await confirmOrderFromRazorpay({
+              db,
+              order,
+              paymentEntity: capturedOrAuth,
+              eventSource: 'ADMIN_RECHECK_RECOVERY',
+              note: `Recovered unconfirmed order during admin payment recheck (${paymentId})`,
+            });
+            if (recRes?.order) order = recRes.order;
+          } else {
+            const isPartial = order.payment?.method === 'partial_cod';
+            await db.collection('orders').updateOne(
+              { $or: [{ orderId: id }, { _id: id }] },
+              {
+                $set: {
+                  'payment.razorpayPaymentId': paymentId,
+                  'payment.status': capturedOrAuth.status === 'captured' ? (isPartial ? 'PARTIALLY_PAID' : 'PAID') : 'AUTHORIZED',
+                  'payment.gatewayMode': orderPayments.gatewayMode || 'live',
+                  'payment.updatedAt': new Date(),
+                },
+              }
+            );
+          }
         } else if (orderPayments.items && orderPayments.items.length > 0) {
           const latestPayment = orderPayments.items[0];
           return NextResponse.json({
@@ -163,32 +176,43 @@ export async function POST(request, { params }) {
 
     // Auto-sync database with live Razorpay status if payment is captured
     if (liveCheck.captured) {
-      const syncedStatus = isPartialCod ? 'PARTIALLY_PAID' : 'PAID';
-      await db.collection('orders').updateOne(
-        { orderId: order.orderId },
-        {
-          $set: {
-            'payment.status': syncedStatus,
-            'payment.amountCaptured': liveCheck.amount,
-            'payment.gatewayMode': liveCheck.mode,
-            'payment.acquirerRrn': liveCheck.rrn,
-            'payment.lastRecheckedAt': new Date(),
-            updatedAt: new Date(),
-          },
-          $push: {
-            paymentHistory: {
-              event: 'ADMIN_RECHECK_SYNC',
-              status: syncedStatus,
-              gatewayStatus: liveCheck.status,
-              gatewayMode: liveCheck.mode,
-              amount: liveCheck.amount,
-              rrn: liveCheck.rrn,
-              timestamp: new Date(),
-              note: `Admin rechecked with Razorpay API. Status: ${liveCheck.status.toUpperCase()}, Amount: ₹${liveCheck.amount}`,
+      if (order.status !== 'CONFIRMED' || ['PENDING_PAYMENT', 'PAYMENT_FAILED', 'VERIFICATION_FAILED', 'PENDING'].includes(order.payment?.status)) {
+        const rawPayment = await fetchRazorpayPayment(paymentId);
+        await confirmOrderFromRazorpay({
+          db,
+          order,
+          paymentEntity: rawPayment,
+          eventSource: 'ADMIN_RECHECK_RECOVERY',
+          note: `Confirmed order during admin recheck (${paymentId}, ₹${liveCheck.amount})`,
+        });
+      } else {
+        const syncedStatus = isPartialCod ? 'PARTIALLY_PAID' : 'PAID';
+        await db.collection('orders').updateOne(
+          { orderId: order.orderId },
+          {
+            $set: {
+              'payment.status': syncedStatus,
+              'payment.amountCaptured': liveCheck.amount,
+              'payment.gatewayMode': liveCheck.mode,
+              'payment.acquirerRrn': liveCheck.rrn,
+              'payment.lastRecheckedAt': new Date(),
+              updatedAt: new Date(),
             },
-          },
-        }
-      );
+            $push: {
+              paymentHistory: {
+                event: 'ADMIN_RECHECK_SYNC',
+                status: syncedStatus,
+                gatewayStatus: liveCheck.status,
+                gatewayMode: liveCheck.mode,
+                amount: liveCheck.amount,
+                rrn: liveCheck.rrn,
+                timestamp: new Date(),
+                note: `Admin rechecked with Razorpay API. Status: ${liveCheck.status.toUpperCase()}, Amount: ₹${liveCheck.amount}`,
+              },
+            },
+          }
+        );
+      }
     }
 
     return NextResponse.json({

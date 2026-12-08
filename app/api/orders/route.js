@@ -3,6 +3,7 @@ import { initDb } from '@/lib/mongodb';
 import { createShiprocketOrder } from '@/lib/shiprocket';
 import { sendOrderConfirmationEmail } from '@/lib/email';
 import { verifyAndRecheckPayment } from '@/lib/razorpay';
+import { reconcilePendingOrderWithRazorpay } from '@/lib/order-confirmation';
 import { rateLimit } from '@/lib/ratelimit';
 
 export const dynamic = 'force-dynamic';
@@ -223,6 +224,8 @@ export async function POST(request) {
         }
       : { orderId };
 
+    const existingOrder = await db.collection('orders').findOne(orderFilter);
+
     const paymentHistoryEntry = {
       event: isFullCod ? 'COD_ORDER_PLACED' : 'PAYMENT_VERIFIED_AND_CAPTURED',
       status: orderDoc.payment.status,
@@ -239,35 +242,46 @@ export async function POST(request) {
         : `₹${advancePaid} successfully captured on Razorpay [${verifiedPaymentInfo?.mode?.toUpperCase()}]`,
     };
 
+    const setUpdate = { ...orderDoc };
+    if (existingOrder?.fulfillmentStatus && existingOrder.fulfillmentStatus !== 'PENDING') {
+      setUpdate.fulfillmentStatus = existingOrder.fulfillmentStatus;
+    }
+
     await db.collection('orders').updateOne(
       orderFilter,
       {
-        $set: orderDoc,
+        $set: setUpdate,
         $push: { paymentHistory: paymentHistoryEntry },
       },
       { upsert: true }
     );
 
-    // 2b. Atomically decrement stock for ordered products
-    try {
-      for (const item of orderDoc.items) {
-        const qty = Number(item.quantity) || 1;
-        const prodId = item.slug || item.id;
-        if (prodId) {
-          await db.collection('products').updateOne(
-            {
-              $or: [{ slug: prodId }, { id: prodId }, { sku: prodId }],
-              stockQuantity: { $exists: true, $gt: 0 },
-            },
-            {
-              $inc: { stockQuantity: -qty },
-              $set: { updatedAt: new Date() },
-            }
-          );
+    // 2b. Atomically decrement stock once for ordered products
+    if (!existingOrder?.stockDecremented) {
+      try {
+        for (const item of orderDoc.items) {
+          const qty = Number(item.quantity) || 1;
+          const prodId = item.slug || item.id;
+          if (prodId) {
+            await db.collection('products').updateOne(
+              {
+                $or: [{ slug: prodId }, { id: prodId }, { sku: prodId }],
+                stockQuantity: { $exists: true, $gt: 0 },
+              },
+              {
+                $inc: { stockQuantity: -qty },
+                $set: { updatedAt: new Date() },
+              }
+            );
+          }
         }
+        await db.collection('orders').updateOne(
+          { orderId },
+          { $set: { stockDecremented: true } }
+        );
+      } catch (stockErr) {
+        console.warn('[Inventory] Non-blocking stock decrement warning:', stockErr.message);
       }
-    } catch (stockErr) {
-      console.warn('[Inventory] Non-blocking stock decrement warning:', stockErr.message);
     }
 
     // 3. Upsert customer profile in MongoDB 'users' collection
@@ -308,50 +322,56 @@ export async function POST(request) {
 
     console.log(`[MongoDB] Successfully confirmed Order ${orderId} in database.`);
 
-    // 4. Automatically push confirmed order to Shiprocket
-    let shiprocketResult = null;
-    try {
-      shiprocketResult = await createShiprocketOrder(orderDoc);
-      console.log(
-        `[Shiprocket] Successfully pushed Order ${orderId} to Shiprocket. Shipment ID: ${shiprocketResult.shipment_id}`
-      );
+    // 4. Automatically push confirmed order to Shiprocket if not already created (e.g. by webhook)
+    let shiprocketResult = existingOrder?.shiprocket?.orderId ? existingOrder.shiprocket : null;
+    if (!existingOrder?.shiprocket?.orderId) {
+      try {
+        shiprocketResult = await createShiprocketOrder(orderDoc);
+        console.log(
+          `[Shiprocket] Successfully pushed Order ${orderId} to Shiprocket. Shipment ID: ${shiprocketResult.shipment_id}`
+        );
 
-      await db.collection('orders').updateOne(
-        { orderId },
-        {
-          $set: {
-            shiprocket: {
-              orderId: shiprocketResult.order_id,
-              shipmentId: shiprocketResult.shipment_id,
-              status: shiprocketResult.status || 'NEW',
-              awbCode: shiprocketResult.awb_code || null,
-              courierName: shiprocketResult.courier_name || null,
-              createdAt: new Date(),
+        await db.collection('orders').updateOne(
+          { orderId },
+          {
+            $set: {
+              shiprocket: {
+                orderId: shiprocketResult.order_id,
+                shipmentId: shiprocketResult.shipment_id,
+                status: shiprocketResult.status || 'NEW',
+                awbCode: shiprocketResult.awb_code || null,
+                courierName: shiprocketResult.courier_name || null,
+                createdAt: new Date(),
+              },
             },
-          },
-        }
-      );
-    } catch (srError) {
-      console.error(`[Shiprocket] Error pushing Order ${orderId} to Shiprocket:`, srError.message);
-      await db.collection('orders').updateOne(
-        { orderId },
-        {
-          $set: {
-            shiprocket: {
-              status: 'FAILED',
-              error: srError.message,
-              failedAt: new Date(),
+          }
+        );
+      } catch (srError) {
+        console.error(`[Shiprocket] Error pushing Order ${orderId} to Shiprocket:`, srError.message);
+        await db.collection('orders').updateOne(
+          { orderId },
+          {
+            $set: {
+              shiprocket: {
+                status: 'FAILED',
+                error: srError.message,
+                failedAt: new Date(),
+              },
             },
-          },
-        }
-      );
+          }
+        );
+      }
     }
 
-    // 5. Send Order Confirmation Email via Hostinger SMTP
-    if (orderDoc.customer?.email) {
-      sendOrderConfirmationEmail(orderDoc).catch((e) =>
-        console.warn(`[Email Service] Non-blocking order confirmation error for #${orderId}:`, e.message)
-      );
+    // 5. Send Order Confirmation Email once via Hostinger SMTP
+    if (!existingOrder?.confirmationEmailSent && orderDoc.customer?.email) {
+      sendOrderConfirmationEmail(orderDoc)
+        .then(() =>
+          db.collection('orders').updateOne({ orderId }, { $set: { confirmationEmailSent: true } })
+        )
+        .catch((e) =>
+          console.warn(`[Email Service] Non-blocking order confirmation error for #${orderId}:`, e.message)
+        );
     }
 
     return NextResponse.json({
@@ -394,11 +414,14 @@ export async function GET(request) {
     const db = await initDb();
 
     if (orderId) {
-      const order = await db.collection('orders').findOne({ orderId });
+      let order = await db.collection('orders').findOne({ orderId });
       if (!order) {
         return NextResponse.json({ error: 'Order not found' }, { status: 404 });
       }
-      return NextResponse.json({ success: true, order });
+      // Auto-recover if customer paid on Razorpay (e.g., UPI intent) but client callback didn't finish
+      const reconciled = await reconcilePendingOrderWithRazorpay(db, order, 'GET_ORDER_AUTO_RECONCILE');
+      order = reconciled.order || order;
+      return NextResponse.json({ success: true, order, recovered: reconciled.reconciled });
     }
 
     const filter = {};

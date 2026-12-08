@@ -14,7 +14,19 @@ export async function POST(request) {
   if (blockedResponse) return blockedResponse;
 
   try {
-    const { amount, receipt, orderId, notes = {}, items = [] } = await request.json();
+    const {
+      amount,
+      totalOrderAmount,
+      advancePaid,
+      balanceDue,
+      paymentMethod,
+      address,
+      estimatedDelivery,
+      receipt,
+      orderId,
+      notes = {},
+      items = [],
+    } = await request.json();
 
     const numericAmount = Number(amount);
     if (!numericAmount || numericAmount <= 0) {
@@ -40,43 +52,85 @@ export async function POST(request) {
     const finalOrderId = orderId || receipt || `SONU-IN-${Math.floor(100000 + Math.random() * 900000)}`;
     const receiptId = String(finalOrderId).slice(0, 40);
 
+    const method = paymentMethod || notes.method || 'razorpay';
+    const isPartialCod = method === 'partial_cod';
+    const actualTotalAmount = Number(totalOrderAmount || notes.totalOrderAmount || numericAmount);
+    const expectedAdvance = isPartialCod
+      ? Number(advancePaid || notes.advanceDeposit || numericAmount)
+      : actualTotalAmount;
+    const computedBalanceDue = isPartialCod
+      ? Math.max(0, Number(balanceDue ?? (actualTotalAmount - expectedAdvance)))
+      : 0;
+
     const rzpOrder = await createRazorpayOrder({
       amountInPaise,
       receipt: receiptId,
       notes: {
         ...notes,
         orderId: finalOrderId,
+        totalOrderAmount: String(actualTotalAmount),
+        method,
         gatewayMode: creds.mode,
       },
     });
 
-    // Save initial order draft record in MongoDB BEFORE payment starts
+    // Save complete initial order draft record in MongoDB BEFORE payment starts
     try {
       const db = await initDb();
+      const addrObj = address && typeof address === 'object' ? address : null;
+      const fullName =
+        addrObj?.name ||
+        `${addrObj?.firstName || ''} ${addrObj?.lastName || ''}`.trim() ||
+        notes.customerName ||
+        'Customer';
+      const structuredAddress = addrObj
+        ? {
+            houseNo: addrObj.houseNo || '',
+            street: addrObj.street || addrObj.roadArea || '',
+            landmark: addrObj.landmark || '',
+            city: addrObj.city || '',
+            state: addrObj.state || '',
+            pincode: String(addrObj.pincode || '').trim(),
+          }
+        : (notes.address || '');
+
       await db.collection('orders').updateOne(
         { razorpayOrderId: rzpOrder.orderId },
         {
           $set: {
             orderId: finalOrderId,
             razorpayOrderId: rzpOrder.orderId,
-            totalAmount: numericAmount,
+            totalAmount: actualTotalAmount,
             amount: numericAmount,
             currency: rzpOrder.currency || 'INR',
-            items: items || [],
+            items: (items || []).map((item) => ({
+              ...item,
+              id: item.id || item.slug,
+              slug: item.slug || item.id,
+              priceNumber: Number(item.priceNumber || 0),
+              quantity: Number(item.quantity || 1),
+            })),
             customer: {
-              name: notes.customerName || '',
-              email: (notes.customerEmail || '').toLowerCase().trim(),
-              mobile: notes.contact || '',
-              address: notes.address || '',
+              name: fullName,
+              firstName: addrObj?.firstName || '',
+              lastName: addrObj?.lastName || '',
+              email: (addrObj?.email || notes.customerEmail || '').toLowerCase().trim(),
+              mobile: addrObj?.mobile || notes.contact || '',
+              address: structuredAddress,
             },
             payment: {
-              method: notes.method || 'razorpay',
+              method,
               status: 'PENDING_PAYMENT',
+              advancePaid: expectedAdvance,
+              balanceDue: computedBalanceDue,
+              gateway: 'razorpay',
               razorpayOrderId: rzpOrder.orderId,
               expectedAmount: numericAmount,
               expectedAmountInPaise: amountInPaise,
               gatewayMode: creds.mode,
             },
+            estimatedDelivery: estimatedDelivery || '3-5 business days',
+            placedAt: new Date().toISOString(),
             status: 'PENDING',
             updatedAt: new Date(),
           },
@@ -87,6 +141,7 @@ export async function POST(request) {
                 event: 'ORDER_INTENT_CREATED',
                 status: 'PENDING_PAYMENT',
                 amount: numericAmount,
+                totalOrderAmount: actualTotalAmount,
                 razorpayOrderId: rzpOrder.orderId,
                 gatewayMode: creds.mode,
                 timestamp: new Date(),

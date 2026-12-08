@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { initDb } from '@/lib/mongodb';
 import { trackShiprocketOrder, getShiprocketRemittanceDetails, getShiprocketToken } from '@/lib/shiprocket';
+import { reconcilePendingOrderWithRazorpay } from '@/lib/order-confirmation';
 
 export const dynamic = 'force-dynamic';
 
@@ -24,6 +25,47 @@ export async function POST(request) {
   try {
     const db = await initDb();
     const updates = [];
+    const recoveredOrders = [];
+
+    // 0. Recover any unconfirmed Razorpay drafts whose payment was captured (e.g., mobile UPI intent drop-offs)
+    try {
+      const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const pendingDrafts = await db
+        .collection('orders')
+        .find({
+          $or: [
+            { 'payment.status': { $in: ['PENDING_PAYMENT', 'PAYMENT_FAILED', 'VERIFICATION_FAILED', 'PENDING'] } },
+            { status: { $ne: 'CONFIRMED' } },
+          ],
+          $and: [
+            {
+              $or: [
+                { 'payment.razorpayOrderId': { $exists: true, $ne: null } },
+                { razorpayOrderId: { $exists: true, $ne: null } },
+              ],
+            },
+          ],
+          createdAt: { $gte: thirtyDaysAgo },
+        })
+        .sort({ createdAt: -1 })
+        .limit(30)
+        .toArray();
+
+      await Promise.allSettled(
+        pendingDrafts.map(async (draft) => {
+          const res = await reconcilePendingOrderWithRazorpay(db, draft, 'ADMIN_SYNC_RECOVERY');
+          if (res.reconciled && res.order) {
+            recoveredOrders.push({
+              orderId: res.order.orderId,
+              paymentId: res.order.payment?.razorpayPaymentId,
+              paymentStatus: res.order.payment?.status,
+            });
+          }
+        })
+      );
+    } catch (recErr) {
+      console.warn('[Sync Razorpay Recovery Warning]:', recErr.message);
+    }
 
     // 1. Fetch recent active orders directly from Shiprocket to discover newly created or manifested shipments
     try {
@@ -103,8 +145,8 @@ export async function POST(request) {
       .limit(30)
       .toArray();
 
-    if (!activeOrders.length && !updates.length) {
-      return NextResponse.json({ success: true, message: 'No active courier orders to sync', syncedCount: 0 });
+    if (!activeOrders.length && !updates.length && !recoveredOrders.length) {
+      return NextResponse.json({ success: true, message: 'No active courier orders to sync', syncedCount: 0, recoveredCount: 0 });
     }
 
     // Parallel sync each active AWB with Shiprocket Production Tracking API
@@ -189,7 +231,9 @@ export async function POST(request) {
 
     return NextResponse.json({
       success: true,
-      syncedCount: updates.length,
+      syncedCount: updates.length + recoveredOrders.length,
+      recoveredCount: recoveredOrders.length,
+      recoveredOrders,
       updates,
     });
   } catch (error) {
