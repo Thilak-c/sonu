@@ -348,6 +348,125 @@ function AddressScorePieChart({ score, category, risk, address }) {
   );
 }
 
+// --- CANONICAL ORDER STAGE & PARCEL TRACKING HELPERS ---
+function toLocalDateKey(val) {
+  if (!val || String(val).startsWith('0000')) return null;
+  const d = new Date(val);
+  if (isNaN(d.getTime())) return null;
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function getOrderStage(ord) {
+  const raw = String(ord?.fulfillmentStatus || ord?.shiprocket?.status || 'new').toLowerCase().trim();
+  const sr = String(ord?.shiprocket?.status || '').toLowerCase().trim();
+
+  if (raw === 'cancelled' || raw === 'canceled' || sr === 'canceled' || sr === 'cancelled') {
+    return 'cancelled';
+  }
+  if (
+    raw === 'rto' || raw === 'return_to_origin' || raw === 'returned' ||
+    sr.includes('rto') || sr.includes('return')
+  ) {
+    return 'rto';
+  }
+  if (raw === 'delivered' || sr === 'delivered' || sr.endsWith('delivered')) {
+    return 'delivered';
+  }
+  if (
+    raw === 'shipped' || raw === 'in_transit' || raw === 'out_for_delivery' ||
+    sr.includes('in transit') || sr.includes('out for delivery') || sr.includes('shipped') || sr.includes('reached')
+  ) {
+    return 'in_transit';
+  }
+  if (
+    raw === 'pickup_scheduled' || raw === 'manifested' || raw === 'pickup_queued' ||
+    raw === 'picked_up' || raw === 'pickup exception' || raw === 'pickup_exception' ||
+    sr.includes('pickup') || sr.includes('manifest')
+  ) {
+    return 'pickups';
+  }
+  if (raw === 'ready_to_ship') return 'ready_to_ship';
+  if (raw === 'on_hold' || raw === 'hold') return 'on_hold';
+  return 'new';
+}
+
+function hasOrderException(ord) {
+  const stage = getOrderStage(ord);
+  if (stage === 'cancelled' || stage === 'delivered' || stage === 'rto') return false;
+  const sr = String(ord?.shiprocket?.status || '').toLowerCase();
+  if (stage === 'pickups') {
+    return sr.includes('exception') || Boolean(ord?.shiprocket?.pickupExceptionReason);
+  }
+  return sr.includes('ndr') || sr.includes('undelivered') || sr === 'failed';
+}
+
+function isOrderPickupToday(ord) {
+  if (getOrderStage(ord) !== 'pickups') return false;
+  const sr = String(ord?.shiprocket?.status || '').toLowerCase();
+  if (sr.includes('out for pickup')) return true;
+  const todayKey = toLocalDateKey(new Date());
+  const schedKey = toLocalDateKey(ord?.shiprocket?.pickupScheduledDate || ord?.shiprocket?.pickupDate);
+  return Boolean(schedKey && schedKey === todayKey);
+}
+
+function isOrderOutForDeliveryToday(ord) {
+  if (getOrderStage(ord) !== 'in_transit') return false;
+  const sr = String(ord?.shiprocket?.status || '').toLowerCase();
+  if (sr.includes('out for delivery')) return true;
+  const todayKey = toLocalDateKey(new Date());
+  const eddKey = toLocalDateKey(ord?.shiprocket?.edd);
+  return Boolean(eddKey && eddKey === todayKey);
+}
+
+function formatScheduleDateLabel(rawDate) {
+  const key = toLocalDateKey(rawDate);
+  if (!key) return 'Awaiting pickup slot';
+  const todayKey = toLocalDateKey(new Date());
+  const tomorrowKey = toLocalDateKey(new Date(Date.now() + 24 * 60 * 60 * 1000));
+  const d = new Date(rawDate);
+  const shortStr = d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+  if (key === todayKey) return `Today, ${shortStr}`;
+  if (key === tomorrowKey) return `Tomorrow, ${shortStr}`;
+  return `${d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}`;
+}
+
+function getOrderPackageInfo(ord, shiprocketSettings) {
+  const totalUnits = (ord?.items || []).reduce((s, it) => s + (Number(it.quantity) || 1), 0) || 1;
+  const singleL = Number(shiprocketSettings?.singleLength) || 20;
+  const singleB = Number(shiprocketSettings?.singleBreadth) || 15;
+  const singleH = Number(shiprocketSettings?.singleHeight) || 8;
+  const singleW = Number(shiprocketSettings?.singleWeight) || 0.4;
+  const doubleL = Number(shiprocketSettings?.doubleLength) || 35;
+  const doubleB = Number(shiprocketSettings?.doubleBreadth) || 28;
+  const doubleH = Number(shiprocketSettings?.doubleHeight) || 24;
+  const doubleW = Number(shiprocketSettings?.doubleWeight) || 1.8;
+  const addH = Number(shiprocketSettings?.additionalHeightPerUnit) || 12;
+  const addW = Number(shiprocketSettings?.additionalWeightPerUnit) || 0.9;
+
+  let length = singleL;
+  let breadth = singleB;
+  let height = singleH;
+  let deadWeight = singleW;
+  if (totalUnits === 2) {
+    length = doubleL; breadth = doubleB; height = doubleH; deadWeight = doubleW;
+  } else if (totalUnits > 2) {
+    length = doubleL; breadth = doubleB;
+    height = doubleH + (totalUnits - 2) * addH;
+    deadWeight = doubleW + (totalUnits - 2) * addW;
+  }
+  const volWeight = Number(((length * breadth * height) / 5000).toFixed(2));
+  const chargeWeight = Number(Math.max(deadWeight, volWeight).toFixed(2));
+  return {
+    deadWeight: Number(deadWeight.toFixed(2)),
+    volWeight,
+    chargeWeight,
+    dimsLabel: `${length} × ${breadth} × ${height} cm`,
+  };
+}
+
 function OrdersContent() {
   const searchParams = useSearchParams();
   const initialId = searchParams.get('id');
@@ -355,7 +474,9 @@ function OrdersContent() {
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState(null);
   const [activeTab, setActiveTab] = useState('new'); // 'new' | 'ready_to_ship' | 'on_hold' | 'pickups' | 'in_transit' | 'delivered' | 'rto' | 'all'
+  const [quickFilter, setQuickFilter] = useState(null); // null | 'to_dispatch' | 'pickup_today' | 'delivery_today' | 'attention'
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedOrders, setSelectedOrders] = useState([]);
   const [unmaskedPhones, setUnmaskedPhones] = useState({});
@@ -559,14 +680,21 @@ function OrdersContent() {
     }
   };
 
-  const syncShiprocket = async () => {
+  const syncShiprocket = async (silent = false) => {
     try {
       setIsSyncing(true);
       const res = await fetch('/api/orders/sync', { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
+        setLastSyncedAt(new Date());
         if (data.syncedCount > 0) {
-          showToast(`✓ Synced ${data.syncedCount} shipments with Shiprocket`);
+          if (!silent) {
+            showToast(
+              data.recoveredCount > 0
+                ? `✓ Synced ${data.syncedCount} orders (recovered ${data.recoveredCount} paid order${data.recoveredCount > 1 ? 's' : ''})`
+                : `✓ Synced ${data.syncedCount} shipments with Shiprocket`
+            );
+          }
           fetchOrders();
         }
       }
@@ -579,8 +707,11 @@ function OrdersContent() {
 
   useEffect(() => {
     fetchOrders();
-    // Auto-sync live shipment statuses whenever admin opens the manage orders page
-    syncShiprocket();
+    syncShiprocket(false);
+    const interval = setInterval(() => {
+      syncShiprocket(true);
+    }, 2 * 60 * 1000);
+    return () => clearInterval(interval);
   }, []);
 
   // Real-time automatic search 0.5s (500ms) after user stops typing
@@ -631,18 +762,18 @@ function OrdersContent() {
     );
   };
 
-  // Step 1: Ready to Ship (Assign AWB & Courier - Shiprocket Live Production)
+  // 1-Click Dispatch: Create SR Order + Cheapest Surface AWB + Pickup + Label + Manifest
   const handleShipNow = async (orderId, e) => {
     if (e) e.stopPropagation();
     try {
       setActionLoading(orderId);
-      const res = await fetch(`/api/orders/${orderId}/ready-to-ship`, {
+      const res = await fetch(`/api/orders/${orderId}/dispatch`, {
         method: 'POST',
       });
       const data = await res.json();
 
       if (res.ok && data.success) {
-        showToast(`✓ Order ${orderId} Ready to Ship! AWB: ${data.awbCode}`);
+        showToast(`✓ ${data.message || `Dispatched! AWB: ${data.awbCode}`}`);
         setOrders((prev) =>
           prev.map((o) => (o.orderId === orderId ? data.order : o))
         );
@@ -650,11 +781,11 @@ function OrdersContent() {
           setSelectedOrder(data.order);
         }
       } else {
-        alert(data.error || 'Failed to process shipment');
+        alert(data.error || 'Failed to dispatch order');
       }
     } catch (err) {
-      console.error('Ready to ship error:', err);
-      alert('Network error while processing shipment');
+      console.error('1-Click Dispatch error:', err);
+      alert('Network error while dispatching order');
     } finally {
       setActionLoading(null);
     }
@@ -1690,13 +1821,33 @@ function OrdersContent() {
     showToast(`Copied ${label} to clipboard!`);
   };
 
+  const dailyStats = useMemo(() => {
+    let toDispatch = 0;
+    let pickupToday = 0;
+    let deliveryToday = 0;
+    let attention = 0;
+    const todayLabelUrls = [];
+
+    for (const ord of orders) {
+      if (ord.payment?.status === 'PENDING_PAYMENT') continue;
+      const stage = getOrderStage(ord);
+      if (stage === 'new' || stage === 'ready_to_ship') toDispatch += 1;
+      if (isOrderPickupToday(ord)) {
+        pickupToday += 1;
+        if (ord.shiprocket?.labelUrl) todayLabelUrls.push(ord.shiprocket.labelUrl);
+      }
+      if (isOrderOutForDeliveryToday(ord)) deliveryToday += 1;
+      if (hasOrderException(ord)) attention += 1;
+    }
+
+    return { toDispatch, pickupToday, deliveryToday, attention, todayLabelUrls };
+  }, [orders]);
+
   const filteredOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return orders.filter((ord) => {
-      // Ignore uncompleted/abandoned checkout drafts
-      if (ord.payment?.status === 'PENDING_PAYMENT') return false;
+      if (ord.payment?.status === 'PENDING_PAYMENT' && !q) return false;
 
-      // Realtime in-memory match while typing
       if (q) {
         const orderIdMatch = (ord.orderId || '').toLowerCase().includes(q);
         const nameMatch = (ord.customer?.name || ord.customerName || `${ord.customer?.firstName || ''} ${ord.customer?.lastName || ''}`).toLowerCase().includes(q);
@@ -1705,7 +1856,6 @@ function OrdersContent() {
         const awbMatch = (ord.shiprocket?.awbCode || '').toLowerCase().includes(q);
         const courierMatch = (ord.shiprocket?.courierName || '').toLowerCase().includes(q);
 
-        // Product details match (product name, title, SKU, size, color, category)
         const productMatch = (ord.items || []).some((item) => {
           const title = (item.name || item.title || item.productName || '').toLowerCase();
           const sku = (item.sku || item.id || item.productId || '').toLowerCase();
@@ -1726,57 +1876,17 @@ function OrdersContent() {
         }
       }
 
-      const status = (ord.fulfillmentStatus || ord.shiprocket?.status || 'new').toLowerCase();
-      const srStatus = String(ord.shiprocket?.status || '').toLowerCase();
-      const isPickupOrManifest =
-        status === 'pickup_scheduled' ||
-        status === 'manifested' ||
-        status === 'pickup_queued' ||
-        status === 'picked_up' ||
-        status === 'pickup exception' ||
-        status === 'pickup_exception' ||
-        srStatus.includes('pickup') ||
-        srStatus.includes('manifest') ||
-        Boolean(ord.shiprocket?.manifestUrl) ||
-        Boolean(ord.shiprocket?.pickupToken);
+      const stage = getOrderStage(ord);
 
-      // Cancelled orders: ONLY shown in 'all' tab, unless they have an active pickup/manifest in Shiprocket
-      if (status === 'cancelled' && !isPickupOrManifest) {
-        return activeTab === 'all';
-      }
+      if (quickFilter === 'to_dispatch') return stage === 'new' || stage === 'ready_to_ship';
+      if (quickFilter === 'pickup_today') return isOrderPickupToday(ord);
+      if (quickFilter === 'delivery_today') return isOrderOutForDeliveryToday(ord);
+      if (quickFilter === 'attention') return hasOrderException(ord);
 
-      if (activeTab === 'new') {
-        return (
-          status === 'new' ||
-          status === 'pending' ||
-          status === 'unfulfilled' ||
-          status === 'confirmed' ||
-          (!ord.fulfillmentStatus && status !== 'on_hold' && status !== 'hold')
-        );
-      }
-      if (activeTab === 'ready_to_ship') return status === 'ready_to_ship';
-      if (activeTab === 'on_hold') return status === 'on_hold' || status === 'hold';
-      if (activeTab === 'pickups') {
-        return isPickupOrManifest;
-      }
-      if (activeTab === 'in_transit') {
-        return (
-          status === 'shipped' ||
-          status === 'in_transit' ||
-          status === 'out_for_delivery'
-        );
-      }
-      if (activeTab === 'delivered') return status === 'delivered';
-      if (activeTab === 'rto') {
-        return (
-          status === 'rto' ||
-          status === 'return_to_origin' ||
-          status === 'returned'
-        );
-      }
-      return true; // 'all'
+      if (activeTab === 'all') return true;
+      return stage === activeTab;
     });
-  }, [orders, activeTab, searchQuery]);
+  }, [orders, activeTab, quickFilter, searchQuery]);
 
   const totalPages = Math.max(1, Math.ceil(filteredOrders.length / itemsPerPage));
   const paginatedOrders = useMemo(() => {
@@ -1799,44 +1909,9 @@ function OrdersContent() {
     orders.forEach((ord) => {
       if (ord.payment?.status === 'PENDING_PAYMENT') return;
       counts.all += 1;
-      const status = (ord.fulfillmentStatus || ord.shiprocket?.status || 'new').toLowerCase();
-
-      // Cancelled orders only belong to 'all'
-      if (status === 'cancelled') return;
-
-      if (status === 'on_hold' || status === 'hold') {
-        counts.on_hold += 1;
-      } else if (
-        status === 'new' ||
-        status === 'pending' ||
-        status === 'unfulfilled' ||
-        status === 'confirmed' ||
-        !ord.fulfillmentStatus
-      ) {
-        counts.new += 1;
-      } else if (status === 'ready_to_ship') {
-        counts.ready_to_ship += 1;
-      } else if (
-        status === 'pickup_scheduled' ||
-        status === 'manifested' ||
-        status === 'pickup_queued' ||
-        status === 'picked_up'
-      ) {
-        counts.pickups += 1;
-      } else if (
-        status === 'shipped' ||
-        status === 'in_transit' ||
-        status === 'out_for_delivery'
-      ) {
-        counts.in_transit += 1;
-      } else if (status === 'delivered') {
-        counts.delivered += 1;
-      } else if (
-        status === 'rto' ||
-        status === 'return_to_origin' ||
-        status === 'returned'
-      ) {
-        counts.rto += 1;
+      const stage = getOrderStage(ord);
+      if (stage !== 'cancelled' && counts[stage] !== undefined) {
+        counts[stage] += 1;
       }
     });
 
@@ -1950,36 +2025,140 @@ function OrdersContent() {
             </form>
           </div>
 
-          {/* Right: + Create Test Order & Refresh */}
+          {/* Right: Live Sync Status & Refresh */}
           <div className="flex items-center gap-2.5 shrink-0">
-
-
+            {lastSyncedAt && (
+              <span className="hidden sm:inline-block text-[11.5px] text-neutral-500">
+                Synced {lastSyncedAt.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
+              </span>
+            )}
             <button
               type="button"
               onClick={async () => {
-                await syncShiprocket();
+                await syncShiprocket(false);
                 await fetchOrders();
               }}
               className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-100 text-[13px] font-medium text-[#111111] shadow-2xs transition-colors cursor-pointer"
               title="Sync with Shiprocket & Refresh"
             >
               <RefreshCw className={`w-3.5 h-3.5 text-neutral-700 ${loading || isSyncing ? 'animate-spin' : ''}`} />
-              <span>{isSyncing ? 'Syncing...' : 'Refresh'}</span>
+              <span>{isSyncing ? 'Syncing...' : 'Sync Now'}</span>
             </button>
           </div>
 
         </div>
 
+        {/* 1B. TODAY'S DISPATCH & LIVE PARCEL COMMAND BAR */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
+          <button
+            type="button"
+            onClick={() => {
+              setQuickFilter((prev) => (prev === 'to_dispatch' ? null : 'to_dispatch'));
+              setCurrentPage(1);
+            }}
+            className={`text-left p-3.5 rounded-xl border transition-all cursor-pointer ${
+              quickFilter === 'to_dispatch'
+                ? 'border-[#111111] bg-neutral-100/80 shadow-xs'
+                : 'border-neutral-200 bg-white hover:border-neutral-400'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] uppercase tracking-wider text-neutral-500">To Dispatch</span>
+              <Package className="w-4 h-4 text-neutral-500" />
+            </div>
+            <p className="text-[22px] font-medium text-[#111111] mt-1 leading-tight">{dailyStats.toDispatch}</p>
+            <p className="text-[11px] text-neutral-500 mt-0.5">Ready for 1-click cheapest Surface</p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setQuickFilter((prev) => (prev === 'pickup_today' ? null : 'pickup_today'));
+              setCurrentPage(1);
+            }}
+            className={`text-left p-3.5 rounded-xl border transition-all cursor-pointer ${
+              quickFilter === 'pickup_today'
+                ? 'border-[#0B7D3E] bg-[#EAF7EE]/60 shadow-xs'
+                : 'border-neutral-200 bg-white hover:border-neutral-400'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] uppercase tracking-wider text-neutral-500">Pickup Coming Today</span>
+              <Truck className="w-4 h-4 text-[#0B7D3E]" />
+            </div>
+            <div className="flex items-baseline justify-between mt-1">
+              <p className="text-[22px] font-medium text-[#111111] leading-tight">{dailyStats.pickupToday}</p>
+              {dailyStats.todayLabelUrls.length > 0 && (
+                <span
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    dailyStats.todayLabelUrls.forEach((u) => window.open(u, '_blank'));
+                  }}
+                  className="text-[11px] font-medium text-[#0B7D3E] underline hover:opacity-80"
+                >
+                  Open {dailyStats.todayLabelUrls.length} Labels
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-neutral-500 mt-0.5">Scheduled / Out for Pickup today</p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setQuickFilter((prev) => (prev === 'delivery_today' ? null : 'delivery_today'));
+              setCurrentPage(1);
+            }}
+            className={`text-left p-3.5 rounded-xl border transition-all cursor-pointer ${
+              quickFilter === 'delivery_today'
+                ? 'border-[#111111] bg-neutral-100/80 shadow-xs'
+                : 'border-neutral-200 bg-white hover:border-neutral-400'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] uppercase tracking-wider text-neutral-500">Reaching Today</span>
+              <CheckCircle2 className="w-4 h-4 text-neutral-600" />
+            </div>
+            <p className="text-[22px] font-medium text-[#111111] mt-1 leading-tight">{dailyStats.deliveryToday}</p>
+            <p className="text-[11px] text-neutral-500 mt-0.5">Out for Delivery / ETA today</p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setQuickFilter((prev) => (prev === 'attention' ? null : 'attention'));
+              setCurrentPage(1);
+            }}
+            className={`text-left p-3.5 rounded-xl border transition-all cursor-pointer ${
+              quickFilter === 'attention'
+                ? 'border-amber-600 bg-amber-50 shadow-xs'
+                : dailyStats.attention > 0
+                  ? 'border-amber-300 bg-amber-50/40 hover:border-amber-500'
+                  : 'border-neutral-200 bg-white hover:border-neutral-400'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] uppercase tracking-wider text-neutral-500">Needs Attention</span>
+              <AlertTriangle className={`w-4 h-4 ${dailyStats.attention > 0 ? 'text-amber-600' : 'text-neutral-400'}`} />
+            </div>
+            <p className={`text-[22px] font-medium mt-1 leading-tight ${dailyStats.attention > 0 ? 'text-amber-800' : 'text-[#111111]'}`}>
+              {dailyStats.attention}
+            </p>
+            <p className="text-[11px] text-neutral-500 mt-0.5">Pickup exceptions / failed sync</p>
+          </button>
+        </div>
+
         {/* 2. PRIMARY NAVIGATION TABS */}
         <div className="flex items-center gap-2 sm:gap-3 md:gap-4 lg:gap-6 border-b border-neutral-200 overflow-x-auto scrollbar-none mb-4">
           {navTabs.map((tab) => {
-            const isActive = activeTab === tab.id;
+            const isActive = !quickFilter && activeTab === tab.id;
             const count = tabCounts[tab.id];
             return (
               <button
                 key={tab.id}
                 type="button"
                 onClick={() => {
+                  setQuickFilter(null);
                   setActiveTab(tab.id);
                   setCurrentPage(1);
                 }}
@@ -2002,9 +2181,21 @@ function OrdersContent() {
 
         {/* 3. ORDER COUNTS */}
         <div className="flex items-center justify-between mb-3">
-          <p className="text-[12.5px] text-neutral-500 font-normal">
-            Showing {filteredOrders.length} {filteredOrders.length === 1 ? 'Order' : 'Orders'} (Page {currentPage} of {totalPages})
-          </p>
+          <div className="flex items-center gap-2.5">
+            <p className="text-[12.5px] text-neutral-500 font-normal">
+              Showing {filteredOrders.length} {filteredOrders.length === 1 ? 'Order' : 'Orders'} (Page {currentPage} of {totalPages})
+            </p>
+            {quickFilter && (
+              <button
+                type="button"
+                onClick={() => setQuickFilter(null)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-neutral-900 text-white text-[11px] font-medium cursor-pointer"
+              >
+                <span>Filter: {quickFilter.replace('_', ' ')}</span>
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* 5. ORDERS TABLE & PAGINATION CONTAINER (Dynamic Viewport Height & Edge-to-Edge Bleed) */}
@@ -2073,24 +2264,21 @@ function OrdersContent() {
                   const items = ord.items || [];
                   const firstItem = items[0] || {};
 
-                  const rawStatus = (ord.fulfillmentStatus || ord.shiprocket?.status || 'NEW').toLowerCase();
-                  const rowSrStatus = String(ord.shiprocket?.status || '').toLowerCase();
-                  const hasActivePickupOrManifest = Boolean(ord.shiprocket?.manifestUrl) || Boolean(ord.shiprocket?.pickupToken) || rowSrStatus.includes('pickup') || rowSrStatus.includes('manifest');
-                  const isCancelled = rawStatus === 'cancelled' && !hasActivePickupOrManifest;
-                  const isHold = !isCancelled && (rawStatus === 'on_hold' || rawStatus === 'hold');
-                  const isNew = !isCancelled && !isHold && (rawStatus === 'new' || rawStatus === 'pending' || rawStatus === 'unfulfilled' || rawStatus === 'confirmed' || !ord.fulfillmentStatus);
-                  const isReadyToShip = !isCancelled && rawStatus === 'ready_to_ship';
-                  const isPickup = !isCancelled && (rawStatus === 'pickup_scheduled' || rawStatus === 'pickup_queued' || rawStatus === 'picked_up' || rawStatus === 'pickup exception' || rawStatus === 'pickup_exception' || rowSrStatus.includes('pickup') || Boolean(ord.shiprocket?.pickupToken));
-                  const isManifested = !isCancelled && (rawStatus === 'manifested' || rowSrStatus.includes('manifest') || Boolean(ord.shiprocket?.manifestUrl));
-                  const isInTransit = !isCancelled && (rawStatus === 'shipped' || rawStatus === 'in_transit' || rawStatus === 'out_for_delivery');
-                  const isDelivered = !isCancelled && rawStatus === 'delivered';
-                  const isRto = !isCancelled && (rawStatus === 'rto' || rawStatus === 'return_to_origin' || rawStatus === 'returned');
-                  const isPickupException = !isCancelled && (
-                    rawStatus === 'pickup exception' ||
-                    rawStatus === 'pickup_exception' ||
-                    rowSrStatus.includes('exception') ||
-                    Boolean(ord.shiprocket?.pickupExceptionReason)
-                  );
+                  const stage = getOrderStage(ord);
+                  const isCancelled = stage === 'cancelled';
+                  const isHold = stage === 'on_hold';
+                  const isNew = stage === 'new';
+                  const isReadyToShip = stage === 'ready_to_ship';
+                  const isPickup = stage === 'pickups';
+                  const isInTransit = stage === 'in_transit';
+                  const isDelivered = stage === 'delivered';
+                  const isRto = stage === 'rto';
+                  const isPickupException = hasOrderException(ord);
+                  const pickupToday = isOrderPickupToday(ord);
+                  const deliveryToday = isOrderOutForDeliveryToday(ord);
+                  const latestScan = Array.isArray(ord.shiprocket?.activities) ? ord.shiprocket.activities[0] : null;
+                  const currentHubLabel = ord.shiprocket?.currentHub || latestScan?.location || '';
+                  const latestActivityLabel = ord.shiprocket?.latestActivity || latestScan?.activity || '';
 
                   const isCod = ord.payment?.method === 'partial_cod' || ord.payment?.method === 'cod' || ord.payment?.method === 'full_cod';
                   const isDeliveredTab = activeTab === 'delivered' || isDelivered;
@@ -2267,50 +2455,21 @@ function OrdersContent() {
                         )}
                       </div>
 
-                      {/* 5. Package Details */}
+                      {/* 5. Package Details (Exact Volume, Weight & Courier Rate) */}
                       {(() => {
-                        const totalUnits = (ord.items || []).reduce((s, it) => s + (Number(it.quantity) || 1), 0) || 1;
-                        
-                        // Live dimensions from Admin Shiprocket settings
-                        const singleL = Number(shiprocketSettings?.singleLength) || 20;
-                        const singleB = Number(shiprocketSettings?.singleBreadth) || 15;
-                        const singleH = Number(shiprocketSettings?.singleHeight) || 8;
-                        const singleW = Number(shiprocketSettings?.singleWeight) || 0.4;
-
-                        const doubleL = Number(shiprocketSettings?.doubleLength) || 35;
-                        const doubleB = Number(shiprocketSettings?.doubleBreadth) || 28;
-                        const doubleH = Number(shiprocketSettings?.doubleHeight) || 24;
-                        const doubleW = Number(shiprocketSettings?.doubleWeight) || 1.8;
-
-                        const addH = Number(shiprocketSettings?.additionalHeightPerUnit) || 12;
-                        const addW = Number(shiprocketSettings?.additionalWeightPerUnit) || 0.9;
-
-                        let pkgWeight = '';
-                        let pkgDim = '';
-
-                        if (totalUnits === 1) {
-                          pkgWeight = `${singleW} Kg`;
-                          pkgDim = `${singleL} x ${singleB} x ${singleH} cm`;
-                        } else if (totalUnits === 2) {
-                          pkgWeight = `${doubleW} Kg`;
-                          pkgDim = `${doubleL} x ${doubleB} x ${doubleH} cm`;
-                        } else {
-                          const totalWeight = doubleW + (totalUnits - 2) * addW;
-                          const totalHeight = doubleH + (totalUnits - 2) * addH;
-                          pkgWeight = `${totalWeight.toFixed(1)} Kg`;
-                          pkgDim = `${doubleL} x ${doubleB} x ${totalHeight} cm`;
-                        }
-
+                        const pkg = getOrderPackageInfo(ord, shiprocketSettings);
+                        const shippingFee = ord.shiprocket?.rate || ord.shiprocket?.deliveryPrice;
                         return (
-                          <div className="text-[12px] text-neutral-600 space-y-0.5">
+                          <div className="text-[11.5px] text-neutral-600 space-y-0.5">
                             <p>
-                              <span className="text-neutral-500 font-normal">Weight:</span>{' '}
-                              <span className="font-medium text-[#111111]">{pkgWeight}</span>
+                              <span className="text-neutral-500">Dead / Slab:</span>{' '}
+                              <span className="font-medium text-[#111111]">{pkg.deadWeight} / {pkg.chargeWeight} kg</span>
                             </p>
-                            <p className="text-neutral-600 font-medium">{pkgDim}</p>
+                            <p className="text-neutral-600">{pkg.dimsLabel} (Vol {pkg.volWeight} kg)</p>
                             {ord.shiprocket?.courierName && (
-                              <p className="text-[11px] text-neutral-500 font-normal truncate" title={ord.shiprocket.courierName}>
+                              <p className="text-[11px] text-neutral-800 font-medium truncate" title={ord.shiprocket.courierName}>
                                 {ord.shiprocket.courierName}
+                                {shippingFee ? ` • ₹${Number(shippingFee).toFixed(2)}` : ''}
                               </p>
                             )}
                           </div>
@@ -2357,125 +2516,114 @@ function OrdersContent() {
                         })()}
                       </div>
 
-                      {/* 7. Pickup Details & Scheduled Status */}
-                      <div onClick={(e) => e.stopPropagation()} className="space-y-1">
-                        {isPickup || isManifested || ord.shiprocket?.pickupDate || ord.shiprocket?.pickupScheduledDate || rawStatus === 'pickup_scheduled' ? (
+                      {/* 7. Live Parcel Location & Pickup Status */}
+                      <div onClick={(e) => e.stopPropagation()} className="space-y-1 min-w-0">
+                        {isPickup ? (
                           <>
-                            {/* Status Badge matching Shiprocket UI: [PICKUP SCHEDULED] or [PICKUP EXCEPTION] */}
                             {isPickupException ? (
                               <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-medium bg-amber-50 text-amber-800 border border-amber-200">
                                 <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
                                 <span>PICKUP EXCEPTION</span>
                               </div>
+                            ) : pickupToday ? (
+                              <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-medium bg-[#EAF7EE] text-[#0B7D3E] border border-[#b9e6c9]">
+                                <span>COMING TODAY</span>
+                              </div>
                             ) : (
-                              <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-[#EAF7EE] text-[#0B7D3E]">
+                              <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-medium bg-[#EAF7EE] text-[#0B7D3E]">
                                 <span>PICKUP SCHEDULED</span>
                               </div>
                             )}
 
-                            {/* Scheduled Date: For 23 Nov 2026 */}
-                            <p className="text-[12px] font-medium text-[#111111] leading-tight mt-0.5">
-                              {(() => {
-                                const rawDate = ord.shiprocket?.pickupScheduledDate || ord.shiprocket?.pickupDate;
-                                if (rawDate && !String(rawDate).startsWith('0000')) {
-                                  const d = new Date(rawDate);
-                                  if (!isNaN(d.getTime())) {
-                                    return `For ${d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}`;
-                                  }
-                                  return `For ${rawDate}`;
-                                }
-                                return 'For 23 Nov 2026';
-                              })()}
+                            <p className="text-[12px] font-medium text-[#111111] leading-tight">
+                              {formatScheduleDateLabel(ord.shiprocket?.pickupScheduledDate || ord.shiprocket?.pickupDate)}
                             </p>
 
-                            {/* If there is a pickup exception reason, show alert & quick action */}
                             {isPickupException && (
                               <div className="space-y-1 pt-0.5">
                                 <p className="text-[10.5px] text-amber-700 font-medium leading-tight">
-                                  {ord.shiprocket?.pickupExceptionReason || 'Non Serviceable Location'}
+                                  {ord.shiprocket?.pickupExceptionReason || 'Courier pickup exception'}
                                 </p>
                                 <button
                                   type="button"
                                   disabled={actionLoading === `replace-${ord.orderId}`}
                                   onClick={(e) => handleReplaceShipment(ord, e)}
                                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 text-[10px] font-medium border border-amber-300 transition-colors cursor-pointer"
-                                  title="Cancel current shipment & re-assign courier"
+                                  title="Cancel current shipment & switch to cheapest Surface courier"
                                 >
                                   {actionLoading === `replace-${ord.orderId}` ? (
                                     <RefreshCw className="w-2.5 h-2.5 animate-spin text-amber-800" />
                                   ) : (
                                     <RotateCcw className="w-2.5 h-2.5 text-amber-700" />
                                   )}
-                                  <span>Replace Shipment</span>
+                                  <span>Replace (Cheapest Surface)</span>
                                 </button>
                               </div>
                             )}
 
-                            {/* Picking (Hub Location) */}
-                            <div className="relative group/hub block max-w-full">
-                              <p className="text-[11px] text-neutral-700 truncate cursor-help border-b border-dotted border-neutral-300 leading-tight">
-                                <span className="text-neutral-500">Picking: </span>
-                                <span className="font-medium text-[#111111]">{ord.shiprocket?.pickupLocationName || 'Patna One Plaza Hub'}</span>
-                              </p>
-                              {/* Speech Bubble Tooltip */}
-                              <div className="invisible group-hover/hub:visible opacity-0 group-hover/hub:opacity-100 transition-all duration-150 absolute bottom-full left-0 mb-1 z-50 w-72 p-2.5 bg-gray-50 rounded-lg border border-neutral-200 text-left pointer-events-none">
-                                {/* <p className="text-[11px] font-normal text-neutral-400 ">Pickup Facility</p> */}
-                                <p className="text-[12px] font-normal text-[#111111]">Patna One Plaza Hub</p>
-                                <p className="text-[11.5px] font-normal text-neutral-600  leading-relaxed">
-                                  Shop No 101, Patna One Plaza Mall, New Dak Bunglow Road, opp Bharat Petrol Pump, Patna, Bihar, 800001
-                                </p>
-                                {ord.shiprocket?.pickupToken && (
-                                  <p className="mt-0.5 pt-0.5 border-t border-neutral-100 text-[10.5px] font-normal text-neutral-500 font-mono">
-                                    Ref: {ord.shiprocket.pickupToken}
-                                  </p>
-                                )}
-                              </div>
-                            </div>
+                            <p className="text-[10.5px] text-neutral-500 truncate">
+                              {ord.shiprocket?.pickupLocationName || 'Patna One Plaza Hub'}
+                            </p>
 
-                            {/* Picking Update (Courier & Dispatch) */}
-                            {ord.shiprocket?.courierName && (
-                              <div className="text-[10.5px] text-neutral-500 truncate" title={ord.shiprocket.courierName}>
-                                <span>Update: </span>
-                                <span className="font-medium text-neutral-800">{ord.shiprocket.courierName}</span>
-                              </div>
-                            )}
-
-                            {/* Delivery Price */}
-                            {(ord.shiprocket?.rate || ord.shiprocket?.deliveryPrice || (ord.shiprocket?.courierName && (isPickup || isManifested || isReadyToShip))) && (
-                              <div className="text-[11px] font-medium text-[#111111] leading-tight">
-                                <span className="text-neutral-500 font-normal">Delivery: </span>
-                                <span className="font-mono text-neutral-900 font-medium">
-                                  ₹{Number(ord.shiprocket?.rate || ord.shiprocket?.deliveryPrice || (ord.payment?.method?.includes('cod') ? 111.72 : 55.72)).toFixed(2)}
-                                </span>
-                              </div>
-                            )}
-
-                            {/* Manifest Link if generated */}
                             {ord.shiprocket?.manifestUrl && (
-                              <div className="pt-0.5">
-                                <a
-                                  href={ord.shiprocket.manifestUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  onClick={(e) => e.stopPropagation()}
-                                  className="text-[11px] font-medium text-neutral-600 hover:text-black underline inline-flex items-center gap-1"
-                                  title="Download Manifest PDF"
-                                >
-                                  <FileText className="w-3 h-3 text-neutral-500" />
-                                  <span>Manifest PDF</span>
-                                </a>
-                              </div>
+                              <a
+                                href={ord.shiprocket.manifestUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="text-[11px] font-medium text-neutral-700 hover:text-black underline inline-flex items-center gap-1"
+                              >
+                                <FileText className="w-3 h-3 text-neutral-500" />
+                                <span>Manifest PDF</span>
+                              </a>
                             )}
                           </>
+                        ) : isInTransit ? (
+                          <div className="space-y-1">
+                            <div className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-medium ${deliveryToday ? 'bg-[#EAF7EE] text-[#0B7D3E] border border-[#b9e6c9]' : 'bg-neutral-100 text-neutral-800'}`}>
+                              <span>{deliveryToday ? 'OUT FOR DELIVERY TODAY' : (ord.shiprocket?.currentStatus || 'IN TRANSIT')}</span>
+                            </div>
+                            {currentHubLabel && (
+                              <p className="text-[11.5px] font-medium text-[#111111] truncate" title={currentHubLabel}>
+                                {currentHubLabel}
+                              </p>
+                            )}
+                            {latestActivityLabel && (
+                              <p className="text-[10.5px] text-neutral-500 truncate" title={latestActivityLabel}>
+                                {latestActivityLabel}
+                              </p>
+                            )}
+                            {ord.shiprocket?.edd && (
+                              <p className="text-[10.5px] text-neutral-700">
+                                ETA: {formatScheduleDateLabel(ord.shiprocket.edd)}
+                              </p>
+                            )}
+                          </div>
+                        ) : isDelivered ? (
+                          <div className="space-y-0.5">
+                            <p className="text-[11.5px] font-medium text-[#0B7D3E]">Delivered to Customer</p>
+                            {currentHubLabel && (
+                              <p className="text-[10.5px] text-neutral-500 truncate">{currentHubLabel}</p>
+                            )}
+                          </div>
+                        ) : isRto ? (
+                          <div className="space-y-0.5">
+                            <p className="text-[11.5px] font-medium text-neutral-700">{ord.shiprocket?.currentStatus || 'RTO Return'}</p>
+                            {currentHubLabel && (
+                              <p className="text-[10.5px] text-neutral-500 truncate">{currentHubLabel}</p>
+                            )}
+                          </div>
                         ) : (
                           <div className="space-y-0.5">
-                            <span className="text-[12px] font-medium text-neutral-800">Patna Hub</span>
-                            <p className="text-[10.5px] text-neutral-400">Not scheduled</p>
+                            <span className="text-[11.5px] font-medium text-neutral-800">
+                              {isReadyToShip ? 'AWB Assigned • Needs Pickup' : 'Ready for 1-Click Dispatch'}
+                            </span>
+                            <p className="text-[10.5px] text-neutral-500">Cheapest Surface auto-select</p>
                           </div>
                         )}
                       </div>
 
-                      {/* 8. Status Badge */}
+                      {/* 8. Single Canonical Status Badge */}
                       <div className="flex items-center">
                         {isNew && (
                           <span className="inline-flex items-center justify-center px-2 py-0.5 rounded text-[10.5px] font-medium bg-neutral-100 text-neutral-800 border border-neutral-300 whitespace-nowrap shrink-0">
@@ -2489,17 +2637,12 @@ function OrdersContent() {
                         )}
                         {isReadyToShip && (
                           <span className="inline-flex items-center justify-center px-2 py-0.5 rounded text-[10.5px] font-medium bg-neutral-100 text-neutral-800 border border-neutral-300 whitespace-nowrap shrink-0">
-                            READY TO SHIP
+                            PACKING
                           </span>
                         )}
                         {isPickup && (
                           <span className="inline-flex items-center justify-center px-2 py-0.5 rounded text-[10.5px] font-medium bg-neutral-100 text-neutral-800 border border-neutral-300 whitespace-nowrap shrink-0">
-                            PICKUP
-                          </span>
-                        )}
-                        {isManifested && (
-                          <span className="inline-flex items-center justify-center px-2 py-0.5 rounded text-[10.5px] font-medium bg-neutral-100 text-neutral-800 border border-neutral-300 whitespace-nowrap shrink-0">
-                            MANIFESTED
+                            {pickupToday ? 'PICKUP TODAY' : 'PICKUP'}
                           </span>
                         )}
                         {isInTransit && (
@@ -2508,12 +2651,12 @@ function OrdersContent() {
                           </span>
                         )}
                         {isDelivered && (
-                          <span className="inline-flex items-center justify-center px-2 py-0.5 text-[11.5px] font-bold bg-emerald-100/30 text-emerald-600   whitespace-nowrap shrink-0">
+                          <span className="inline-flex items-center justify-center px-2 py-0.5 text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 rounded whitespace-nowrap shrink-0">
                             DELIVERED
                           </span>
                         )}
                         {isRto && (
-                          <span className="inline-flex items-center justify-center px-2 py-0.5 rounded text-[10.5px] font-medium bg-neutral-100 text-neutral-500 border border-neutral-300 whitespace-nowrap shrink-0">
+                          <span className="inline-flex items-center justify-center px-2 py-0.5 rounded text-[10.5px] font-medium bg-neutral-100 text-neutral-600 border border-neutral-300 whitespace-nowrap shrink-0">
                             RTO
                           </span>
                         )}
@@ -2524,277 +2667,227 @@ function OrdersContent() {
                         )}
                       </div>
 
-                      {/* 9. Action Buttons */}
+                      {/* 9. Action Buttons (1 Clean Primary Button + Compact Popover Menu) */}
                       <div className="flex items-center justify-end gap-1.5 relative">
-                        {activeTab === 'pickups' ? (
-                          <div className="flex items-center gap-1.5">
-                            {ord.shiprocket?.labelUrl ? (
-                              <a
-                                href={ord.shiprocket.labelUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={(e) => e.stopPropagation()}
-                                className="px-2.5 py-1.5 rounded-lg bg-[#111111] hover:bg-black text-white text-[11.5px] font-medium transition-all shadow-xs flex items-center gap-1.5 justify-center min-w-[95px] cursor-pointer"
-                              >
-                                <Printer className="w-3.5 h-3.5" />
-                                <span>Print Label</span>
-                              </a>
+                        {isCancelled ? (
+                          <span className="px-2 py-1 text-[11.5px] font-medium text-neutral-400 select-none">
+                            Cancelled
+                          </span>
+                        ) : isNew ? (
+                          <button
+                            type="button"
+                            disabled={actionLoading === ord.orderId}
+                            onClick={(e) => handleShipNow(ord.orderId, e)}
+                            className="px-3 py-1.5 rounded-lg bg-[#111111] hover:bg-black active:scale-[0.98] text-white text-[11.5px] font-medium transition-all shadow-xs flex items-center justify-center whitespace-nowrap cursor-pointer"
+                            title="1-Click: Cheapest Surface AWB + Pickup + Label"
+                          >
+                            {actionLoading === ord.orderId ? (
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin text-white" />
                             ) : (
-                              <button
-                                type="button"
-                                disabled={actionLoading === ord.orderId}
-                                onClick={(e) => handleGenerateLabel(ord.orderId, e)}
-                                className="px-2.5 py-1.5 rounded-lg bg-[#111111] hover:bg-black text-white text-[11.5px] font-medium transition-all shadow-xs flex items-center gap-1.5 justify-center min-w-[95px] cursor-pointer"
-                              >
-                                {actionLoading === ord.orderId ? (
-                                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-white" />
-                                ) : (
-                                  <>
-                                    <Printer className="w-3.5 h-3.5" />
-                                    <span>Print Label</span>
-                                  </>
-                                )}
-                              </button>
+                              <span>Ship Now</span>
                             )}
-
-                            {ord.shiprocket?.manifestUrl && (
-                              <a
-                                href={ord.shiprocket.manifestUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={(e) => e.stopPropagation()}
-                                className="px-2 py-1.5 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-neutral-800 text-[11.5px] font-medium transition-all flex items-center gap-1 justify-center cursor-pointer border border-neutral-300"
-                                title="Download Pickup Manifest"
-                              >
-                                <FileText className="w-3.5 h-3.5 text-neutral-600" />
-                                <span>Manifest</span>
-                              </a>
+                          </button>
+                        ) : isHold ? (
+                          <button
+                            type="button"
+                            disabled={actionLoading === ord.orderId}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleMoveToOnHold(ord);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-white border border-neutral-300 hover:border-[#111111] text-[#111111] text-[11.5px] font-medium transition-all shadow-xs flex items-center justify-center whitespace-nowrap cursor-pointer"
+                          >
+                            <span>Unhold</span>
+                          </button>
+                        ) : isReadyToShip ? (
+                          <button
+                            type="button"
+                            disabled={actionLoading === ord.orderId}
+                            onClick={(e) => handleRequestPickup(ord.orderId, e)}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#111111] hover:bg-black active:scale-[0.98] text-white text-[11.5px] font-medium transition-all shadow-xs flex items-center justify-center whitespace-nowrap cursor-pointer"
+                          >
+                            {actionLoading === ord.orderId ? (
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin text-white" />
+                            ) : (
+                              <span>Schedule Pickup</span>
                             )}
-
-                            {/* Cancel & Replace Shipment Button */}
+                          </button>
+                        ) : isPickup ? (
+                          ord.shiprocket?.labelUrl ? (
+                            <a
+                              href={ord.shiprocket.labelUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#111111] hover:bg-black text-white text-[11.5px] font-medium transition-all shadow-xs flex items-center gap-1 justify-center whitespace-nowrap cursor-pointer"
+                            >
+                              <Printer className="w-3.5 h-3.5 shrink-0" />
+                              <span>Print Label</span>
+                            </a>
+                          ) : (
                             <button
                               type="button"
-                              disabled={actionLoading === `replace-${ord.orderId}`}
-                              onClick={(e) => handleReplaceShipment(ord, e)}
-                              className="px-2 py-1.5 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-neutral-800 text-[11.5px] font-medium transition-all flex items-center gap-1 justify-center cursor-pointer border border-neutral-300"
-                              title="Cancel current shipment & assign replacement courier"
+                              disabled={actionLoading === ord.orderId}
+                              onClick={(e) => handleGenerateLabel(ord.orderId, e)}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#111111] hover:bg-black text-white text-[11.5px] font-medium transition-all shadow-xs flex items-center gap-1 justify-center whitespace-nowrap cursor-pointer"
                             >
-                              {actionLoading === `replace-${ord.orderId}` ? (
-                                <RefreshCw className="w-3.5 h-3.5 animate-spin text-neutral-700" />
+                              {actionLoading === ord.orderId ? (
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin text-white" />
                               ) : (
                                 <>
-                                  <RotateCcw className="w-3.5 h-3.5 text-neutral-600" />
-                                  <span>Replace</span>
+                                  <Printer className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Print Label</span>
                                 </>
                               )}
                             </button>
-                          </div>
-                        ) : (
-                          <>
-                            {isCancelled && (
-                              <span className="px-2 py-1 text-[11.5px] font-medium text-neutral-400 select-none">
-                                Cancelled
-                              </span>
-                            )}
-                            {isNew && (
-                              <button
-                                type="button"
-                                disabled={actionLoading === ord.orderId}
-                                onClick={(e) => handleShipNow(ord.orderId, e)}
-                                className="px-2.5 py-1.5 rounded-lg bg-[#111111] hover:bg-black active:scale-[0.98] text-white text-[11.5px] font-medium transition-all shadow-xs flex items-center justify-center min-w-[90px] cursor-pointer"
-                              >
-                                {actionLoading === ord.orderId ? (
-                                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-white" />
-                                ) : (
-                                  <span>Ready to Ship</span>
-                                )}
-                              </button>
-                            )}
+                          )
+                        ) : isInTransit ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedOrder(ord);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-[#111111] text-[11.5px] font-medium transition-all border border-neutral-300 flex items-center justify-center whitespace-nowrap cursor-pointer"
+                          >
+                            Track Live
+                          </button>
+                        ) : null}
 
-                            {isHold && (
+                        {/* Three-Dot Popover Menu */}
+                        <div className="relative" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            onClick={() => setOpenDropdownId(openDropdownId === ord.orderId ? null : ord.orderId)}
+                            className="w-7 h-7 rounded-full bg-neutral-100 hover:bg-neutral-200 text-[#111111] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                          >
+                            <MoreHorizontal className="w-4 h-4" />
+                          </button>
+
+                          {openDropdownId === ord.orderId && (
+                            <div className="absolute right-0 top-8 z-50 w-64 bg-white rounded-xl shadow-2xl border border-neutral-200 py-1.5 text-[13px] animate-dropdown select-none">
+
+                              {ord.shiprocket?.manifestUrl && (
+                                <a
+                                  href={ord.shiprocket.manifestUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={() => setOpenDropdownId(null)}
+                                  className="w-full px-4 py-2 text-left hover:bg-neutral-50 flex items-center gap-2 text-[#111111] font-medium cursor-pointer transition-colors"
+                                >
+                                  <FileText className="w-3.5 h-3.5 text-neutral-600" />
+                                  <span>Download Manifest PDF</span>
+                                </a>
+                              )}
+
+                              {/* 1. Download Invoice */}
                               <button
                                 type="button"
-                                disabled={actionLoading === ord.orderId}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleMoveToOnHold(ord);
+                                onClick={() => {
+                                  handleDownloadInvoice(ord);
+                                  setOpenDropdownId(null);
                                 }}
-                                className="px-2.5 py-1.5 rounded-lg bg-white border border-neutral-300 hover:border-[#111111] text-[#111111] text-[11.5px] font-medium transition-all shadow-xs flex items-center justify-center min-w-[64px] cursor-pointer"
+                                className="w-full px-4 py-2 text-left hover:bg-neutral-50 flex items-center justify-between text-[#111111] font-medium cursor-pointer transition-colors"
                               >
-                                <span>Unhold</span>
+                                <span>Download Invoice</span>
+                                <span className="text-[12px] text-neutral-400 font-normal">Option + Shift + I</span>
                               </button>
-                            )}
 
-                            {isReadyToShip && (
+                              {/* 2. Edit Order */}
                               <button
                                 type="button"
-                                disabled={actionLoading === ord.orderId}
-                                onClick={(e) => handleRequestPickup(ord.orderId, e)}
-                                className="px-2.5 py-1.5 rounded-lg bg-[#111111] hover:bg-black active:scale-[0.98] text-white text-[11.5px] font-medium transition-all shadow-xs flex items-center justify-center min-w-[68px] cursor-pointer"
-                              >
-                                {actionLoading === ord.orderId ? (
-                                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-white" />
-                                ) : (
-                                  <span>Pickup</span>
-                                )}
-                              </button>
-                            )}
-
-                            {(isPickup || isManifested) && ord.shiprocket?.labelUrl && (
-                              <a
-                                href={ord.shiprocket.labelUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={(e) => e.stopPropagation()}
-                                className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-neutral-100 text-[#111111] border border-neutral-300 text-[11.5px] font-medium transition-all shadow-2xs flex items-center gap-1.5 justify-center min-w-[85px]"
-                              >
-                                <Printer className="w-3 h-3" />
-                                <span>Print Label</span>
-                              </a>
-                            )}
-
-                            {isInTransit && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
+                                onClick={() => {
                                   setSelectedOrder(ord);
+                                  setOpenDropdownId(null);
                                 }}
-                                className="px-2.5 py-1.5 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-[#111111] text-[11.5px] font-medium transition-all border border-neutral-300 flex items-center justify-center min-w-[58px] cursor-pointer"
+                                className="w-full px-4 py-2 text-left hover:bg-neutral-50 flex items-center justify-between text-[#111111] font-medium cursor-pointer transition-colors"
                               >
-                                Track
+                                <span>View Tracking & Edit</span>
+                                <span className="text-[12px] text-neutral-400 font-normal">Option + Shift + E</span>
                               </button>
-                            )}
 
-                            {/* Three-Dot Popover Menu (Matching Exact UI Specification) */}
-                            <div className="relative" onClick={(e) => e.stopPropagation()}>
+                              <div className="border-t border-neutral-200 my-1 mx-3" />
+
+                              {/* 3. Add Order Tag */}
                               <button
                                 type="button"
-                                onClick={() => setOpenDropdownId(openDropdownId === ord.orderId ? null : ord.orderId)}
-                                className="w-7 h-7 rounded-full bg-neutral-100 hover:bg-neutral-200 text-[#111111] flex items-center justify-center transition-colors cursor-pointer"
+                                onClick={() => {
+                                  handleAddOrderTag(ord);
+                                  setOpenDropdownId(null);
+                                }}
+                                className="w-full px-4 py-2 text-left hover:bg-neutral-50 flex items-center text-[#111111] font-medium cursor-pointer transition-colors"
                               >
-                                <MoreHorizontal className="w-4 h-4" />
+                                <span>Add Order Tag</span>
                               </button>
 
-                              {openDropdownId === ord.orderId && (
-                                <div className="absolute right-0 top-8 z-50 w-64 bg-white rounded-xl shadow-2xl border border-neutral-200 py-1.5 text-[13px] animate-dropdown select-none">
+                              {/* 6. Clone Order */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleCloneOrder(ord);
+                                  setOpenDropdownId(null);
+                                }}
+                                className="w-full px-4 py-2 text-left hover:bg-neutral-50 flex items-center text-[#111111] font-medium cursor-pointer transition-colors"
+                              >
+                                <span>Clone Order</span>
+                              </button>
 
-                                  {/* 1. Download Invoice */}
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      handleDownloadInvoice(ord);
-                                      setOpenDropdownId(null);
-                                    }}
-                                    className="w-full px-4 py-2 text-left hover:bg-neutral-50 flex items-center justify-between text-[#111111] font-medium cursor-pointer transition-colors"
-                                  >
-                                    <span>Download Invoice</span>
-                                    <span className="text-[12px] text-neutral-400 font-normal">Option + Shift + I</span>
-                                  </button>
+                              {/* 7. Move to On Hold */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleMoveToOnHold(ord);
+                                  setOpenDropdownId(null);
+                                }}
+                                className="w-full px-4 py-2 text-left hover:bg-neutral-50 flex items-center justify-between text-[#111111] font-medium cursor-pointer transition-colors"
+                              >
+                                <span>{ord.fulfillmentStatus === 'on_hold' ? 'Remove from On Hold' : 'Move to On Hold'}</span>
+                              </button>
 
-                                  {/* 2. Edit Order */}
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setSelectedOrder(ord);
-                                      setOpenDropdownId(null);
-                                    }}
-                                    className="w-full px-4 py-2 text-left hover:bg-neutral-50 flex items-center justify-between text-[#111111] font-medium cursor-pointer transition-colors"
-                                  >
-                                    <span>Edit Order</span>
-                                    <span className="text-[12px] text-neutral-400 font-normal">Option + Shift + E</span>
-                                  </button>
+                              {/* 8. Cancel & Replace Shipment */}
+                              {Boolean(ord.shiprocket?.awbCode || ord.shiprocket?.orderId) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenDropdownId(null);
+                                    handleReplaceShipment(ord);
+                                  }}
+                                  className="w-full px-4 py-2 text-left hover:bg-amber-50 flex items-center justify-between text-amber-900 font-medium cursor-pointer transition-colors"
+                                >
+                                  <div className="flex items-center gap-2">
+                                    <RotateCcw className="w-3.5 h-3.5 text-amber-700" />
+                                    <span>Replace (Cheapest Surface)</span>
+                                  </div>
+                                </button>
+                              )}
 
-                                  {/* Divider */}
-                                  <div className="border-t border-neutral-200 my-1 mx-3" />
-
-                                  {/* 3. Add Order Tag */}
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      handleAddOrderTag(ord);
-                                      setOpenDropdownId(null);
-                                    }}
-                                    className="w-full px-4 py-2 text-left hover:bg-neutral-50 flex items-center text-[#111111] font-medium cursor-pointer transition-colors"
-                                  >
-                                    <span>Add Order Tag</span>
-                                  </button>
-
-                                  {/* 6. Clone Order */}
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      handleCloneOrder(ord);
-                                      setOpenDropdownId(null);
-                                    }}
-                                    className="w-full px-4 py-2 text-left hover:bg-neutral-50 flex items-center text-[#111111] font-medium cursor-pointer transition-colors"
-                                  >
-                                    <span>Clone Order</span>
-                                  </button>
-
-                                  {/* 7. Move to On Hold */}
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      handleMoveToOnHold(ord);
-                                      setOpenDropdownId(null);
-                                    }}
-                                    className="w-full px-4 py-2 text-left hover:bg-neutral-50 flex items-center justify-between text-[#111111] font-medium cursor-pointer transition-colors"
-                                  >
-                                    <span>{ord.fulfillmentStatus === 'on_hold' ? 'Remove from On Hold' : 'Move to On Hold'}</span>
-                                    <span className="bg-[#00a859] text-white text-[11px] font-medium px-1.5 py-0.5 rounded leading-none">
-                                      New
-                                    </span>
-                                  </button>
-
-                                  {/* 8. Cancel & Replace Shipment (Re-assign courier if issue / non-serviceable) */}
-                                  {Boolean(ord.shiprocket?.awbCode || ord.shiprocket?.orderId) && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setOpenDropdownId(null);
-                                        handleReplaceShipment(ord);
-                                      }}
-                                      className="w-full px-4 py-2 text-left hover:bg-amber-50 flex items-center justify-between text-amber-900 font-medium cursor-pointer transition-colors"
-                                    >
-                                      <div className="flex items-center gap-2">
-                                        <RotateCcw className="w-3.5 h-3.5 text-amber-700" />
-                                        <span>Replace Shipment</span>
-                                      </div>
-                                      <span className="text-[11px] text-amber-600 font-normal">Re-assign</span>
-                                    </button>
-                                  )}
-
-                                  {/* 8. Cancel / Restore Order */}
-                                  {ord.fulfillmentStatus !== 'cancelled' ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        updateStatus(ord.orderId, 'cancelled');
-                                        setOpenDropdownId(null);
-                                      }}
-                                      className="w-full px-4 py-2 text-left hover:bg-rose-50 flex items-center text-[#e53935] font-medium cursor-pointer transition-colors"
-                                    >
-                                      <span>Cancel Order</span>
-                                    </button>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        updateStatus(ord.orderId, 'new');
-                                        setOpenDropdownId(null);
-                                      }}
-                                      className="w-full px-4 py-2 text-left hover:bg-neutral-50 flex items-center text-neutral-700 font-medium cursor-pointer transition-colors"
-                                    >
-                                      <span>Restore Order</span>
-                                    </button>
-                                  )}
-
-                                </div>
+                              {/* 9. Cancel / Restore Order */}
+                              {ord.fulfillmentStatus !== 'cancelled' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    updateStatus(ord.orderId, 'cancelled');
+                                    setOpenDropdownId(null);
+                                  }}
+                                  className="w-full px-4 py-2 text-left hover:bg-rose-50 flex items-center text-[#e53935] font-medium cursor-pointer transition-colors"
+                                >
+                                  <span>Cancel Order</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    updateStatus(ord.orderId, 'new');
+                                    setOpenDropdownId(null);
+                                  }}
+                                  className="w-full px-4 py-2 text-left hover:bg-neutral-50 flex items-center text-neutral-700 font-medium cursor-pointer transition-colors"
+                                >
+                                  <span>Restore Order</span>
+                                </button>
                               )}
                             </div>
-                          </>
-                        )}
+                          )}
+                        </div>
                       </div>
 
                     </div>
@@ -2956,15 +3049,15 @@ function OrdersContent() {
               </div>
 
               <div className="flex items-center gap-2">
-                {selectedOrder.fulfillmentStatus === 'new' && (
+                {getOrderStage(selectedOrder) === 'new' && (
                   <button
                     type="button"
                     disabled={actionLoading === selectedOrder.orderId}
                     onClick={(e) => handleShipNow(selectedOrder.orderId, e)}
-                    className="px-3 py-1 rounded-md bg-[#111111] hover:bg-black text-white text-[11px] font-semibold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+                    className="px-3 py-1 rounded-md bg-[#111111] hover:bg-black text-white text-[11px] font-medium transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
                   >
                     <Box className="w-3.5 h-3.5" />
-                    <span>Ready to Ship</span>
+                    <span>{actionLoading === selectedOrder.orderId ? 'Dispatching...' : 'Ship Now (Cheapest Surface)'}</span>
                   </button>
                 )}
                 {selectedOrder.fulfillmentStatus === 'ready_to_ship' && (
@@ -3719,12 +3812,42 @@ function OrdersContent() {
                   </div>
                 </div>
 
-                {/* Pickup details if scheduled */}
-                {(selectedOrder.shiprocket?.pickupDate || selectedOrder.shiprocket?.pickupScheduledDate || selectedOrder.fulfillmentStatus === 'pickup_scheduled' || selectedOrder.fulfillmentStatus === 'manifested') && (
+                {/* 5-Step Live Order Flow Progress Bar */}
+                {(() => {
+                  const stage = getOrderStage(selectedOrder);
+                  const stepIdx = stage === 'delivered' ? 4
+                    : stage === 'in_transit' ? 3
+                    : stage === 'pickups' ? 2
+                    : stage === 'ready_to_ship' ? 1
+                    : 0;
+                  const steps = ['Confirmed', 'AWB / Boxed', 'Pickup', 'In Transit', 'Delivered'];
+                  return (
+                    <div className="p-3 rounded-xl bg-neutral-50 border border-neutral-200/80 space-y-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="uppercase tracking-wider text-neutral-500 font-medium">Order Flow Progress</span>
+                        <span className="font-medium text-[#111111]">
+                          {selectedOrder.shiprocket?.currentStatus || stage.replace('_', ' ').toUpperCase()}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-5 gap-1.5">
+                        {steps.map((label, idx) => (
+                          <div key={label} className="space-y-1">
+                            <div className={`h-1.5 rounded-full ${idx <= stepIdx ? 'bg-[#111111]' : 'bg-neutral-200'}`} />
+                            <p className={`text-[10px] truncate ${idx <= stepIdx ? 'text-[#111111] font-medium' : 'text-neutral-400'}`}>
+                              {label}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Pickup details if scheduled or active */}
+                {getOrderStage(selectedOrder) === 'pickups' && (
                   <div className="p-3 rounded-xl bg-neutral-50 border border-neutral-200/80 space-y-2">
                     <div className="flex items-center justify-between">
-                      {/* Badge matching Shiprocket UI */}
-                      {selectedOrder.shiprocket?.pickupExceptionReason || String(selectedOrder.shiprocket?.status || '').toUpperCase().includes('EXCEPTION') ? (
+                      {hasOrderException(selectedOrder) ? (
                         <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium bg-amber-50 text-amber-800 border border-amber-200">
                           <AlertTriangle className="w-3 h-3 text-amber-600" />
                           <span>Status: Pickup Exception</span>
@@ -3732,33 +3855,22 @@ function OrdersContent() {
                       ) : (
                         <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-medium bg-[#EAF7EE] text-[#0B7D3E]">
                           <Truck className="w-3 h-3 text-[#0B7D3E]" />
-                          <span>PICKUP SCHEDULED</span>
+                          <span>{isOrderPickupToday(selectedOrder) ? 'PICKUP TODAY' : 'PICKUP SCHEDULED'}</span>
                         </div>
                       )}
                       <span className="text-[12px] font-medium text-[#111111]">
-                        {(() => {
-                          const rawDate = selectedOrder.shiprocket?.pickupScheduledDate || selectedOrder.shiprocket?.pickupDate;
-                          if (rawDate && !String(rawDate).startsWith('0000')) {
-                            const d = new Date(rawDate);
-                            if (!isNaN(d.getTime())) {
-                              return `For ${d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}`;
-                            }
-                            return `For ${rawDate}`;
-                          }
-                          return 'For 23 Nov 2026';
-                        })()}
+                        {formatScheduleDateLabel(selectedOrder.shiprocket?.pickupScheduledDate || selectedOrder.shiprocket?.pickupDate)}
                       </span>
                     </div>
 
-                    {/* Exception Alert if non-serviceable */}
-                    {(selectedOrder.shiprocket?.pickupExceptionReason || String(selectedOrder.shiprocket?.status || '').toUpperCase().includes('EXCEPTION')) && (
+                    {hasOrderException(selectedOrder) && (
                       <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[11.5px] space-y-1">
                         <p className="font-medium flex items-center gap-1.5">
                           <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                           <span>Pickup Exception: {selectedOrder.shiprocket?.pickupExceptionReason || 'Non Serviceable Location'}</span>
                         </p>
                         <p className="text-amber-700 text-[11px]">
-                          The current courier partner reported an issue servicing the pickup. Use the button below to cancel this shipment and assign a replacement courier.
+                          The current courier reported a pickup issue. Use the button below to cancel and assign the next cheapest Surface courier.
                         </p>
                       </div>
                     )}
@@ -3827,6 +3939,37 @@ function OrdersContent() {
                         </button>
                       </div>
                     )}
+                  </div>
+                )}
+
+                {/* Live Courier Scan History (No need to open Shiprocket) */}
+                {Array.isArray(selectedOrder.shiprocket?.activities) && selectedOrder.shiprocket.activities.length > 0 && (
+                  <div className="p-3 rounded-xl bg-neutral-50 border border-neutral-200/80 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] uppercase tracking-wider text-neutral-500 font-medium">
+                        Live Courier Scans
+                      </span>
+                      {selectedOrder.shiprocket?.edd && (
+                        <span className="text-[11px] font-medium text-[#111111]">
+                          ETA: {formatScheduleDateLabel(selectedOrder.shiprocket.edd)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                      {selectedOrder.shiprocket.activities.slice(0, 8).map((act, idx) => (
+                        <div key={idx} className="flex items-start gap-2 text-[11.5px]">
+                          <span className={`w-2 h-2 rounded-full mt-1.5 shrink-0 ${idx === 0 ? 'bg-[#0B7D3E]' : 'bg-neutral-300'}`} />
+                          <div className="min-w-0">
+                            <p className={`${idx === 0 ? 'font-medium text-[#111111]' : 'text-neutral-700'}`}>
+                              {act.activity}
+                            </p>
+                            <p className="text-[10.5px] text-neutral-500">
+                              {act.location || 'Hub'} • {act.date || ''}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
 

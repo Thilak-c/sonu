@@ -4,15 +4,40 @@ import { initDb } from './mongodb.js';
 export const EXPECTED_TOKEN = process.env.COURIER_WEBHOOK_SECRET || 'sonu_logistics_live_secure_token_2026';
 
 export function mapShiprocketStatus(statusStr = '', statusId = null) {
-  const s = String(statusStr).toUpperCase();
-  const id = Number(statusId);
+  const s = String(statusStr).toUpperCase().trim();
+  const id = statusId !== null && statusId !== undefined ? Number(statusId) : null;
 
-  if (id === 7 || s.includes('DELIVERED')) return 'delivered';
-  if (id === 6 || id === 17 || id === 18 || s.includes('IN TRANSIT') || s.includes('SHIPPED') || s.includes('OUT FOR DELIVERY')) return 'in_transit';
-  if (id === 3 || id === 4 || id === 19 || s.includes('PICKUP SCHEDULED') || s.includes('PICKED UP') || s.includes('PICKUP GENERATED') || s.includes('OUT FOR PICKUP')) return 'pickup_scheduled';
-  if (id === 8 || id === 9 || id === 13 || id === 14 || id === 15 || id === 16 || s.includes('RTO') || s.includes('RETURN')) return 'rto';
+  // 1. Cancelled first
   if (id === 5 || s.includes('CANCEL')) return 'cancelled';
-  if (id === 20 || s.includes('PICKUP EXCEPTION')) return 'pickup_scheduled';
+
+  // 2. RTO / Return BEFORE Delivered (because "RTO DELIVERED" contains "DELIVERED"!)
+  if (
+    id === 8 || id === 9 || id === 13 || id === 14 || id === 15 || id === 16 ||
+    s.includes('RTO') || s.includes('RETURN')
+  ) {
+    return 'rto';
+  }
+
+  // 3. Delivered (non-RTO)
+  if (id === 7 || s === 'DELIVERED' || s.endsWith('DELIVERED')) return 'delivered';
+
+  // 4. In Transit / Out for Delivery (note: code 20 is IN TRANSIT-AT DESTINATION HUB in Shiprocket)
+  if (
+    id === 6 || id === 17 || id === 18 || id === 20 ||
+    s.includes('IN TRANSIT') || s.includes('SHIPPED') || s.includes('OUT FOR DELIVERY') ||
+    s.includes('REACHED') || s.includes('DISPATCHED')
+  ) {
+    return 'in_transit';
+  }
+
+  // 5. Pickup Scheduled / Picked Up / Out for Pickup / Pickup Exception / Manifested
+  if (
+    id === 3 || id === 4 || id === 19 || id === 34 || id === 35 || id === 42 ||
+    s.includes('PICKUP') || s.includes('PICKED UP') || s.includes('MANIFEST')
+  ) {
+    return 'pickup_scheduled';
+  }
+
   return null;
 }
 
@@ -66,8 +91,11 @@ export async function handleLogisticsWebhook(request) {
     const activities = body.scans || body.shipment_track_activities || [];
     const mappedFulfillment = mapShiprocketStatus(rawStatus, statusId);
 
-    // Strip suffixes like -R1, -BD, -S1 to find the base order ID in MongoDB
-    const cleanOrderId = channelOrderId ? channelOrderId.replace(/-[A-Z0-9]+$/, '') : null;
+    // Strip repeated replacement suffixes like -R2818-R2821 to find base order ID in MongoDB
+    const cleanOrderId = channelOrderId ? channelOrderId.replace(/(?:-[A-Z0-9]+)+$/, '').trim() : null;
+
+    const latestScan = Array.isArray(activities) && activities.length > 0 ? activities[0] : null;
+    const isPastPickup = ['in_transit', 'delivered', 'rto'].includes(mappedFulfillment);
 
     const db = await initDb();
     const query = {
@@ -88,6 +116,10 @@ export async function handleLogisticsWebhook(request) {
       ...(awb ? { 'shiprocket.awbCode': awb, trackingNumber: awb } : {}),
       ...(edd ? { 'shiprocket.edd': edd } : {}),
       ...(activities.length ? { 'shiprocket.activities': activities } : {}),
+      ...(latestScan?.location ? { 'shiprocket.currentHub': latestScan.location } : {}),
+      ...(latestScan?.activity ? { 'shiprocket.latestActivity': latestScan.activity } : {}),
+      ...(latestScan?.date ? { 'shiprocket.latestScanAt': latestScan.date } : {}),
+      ...(isPastPickup ? { 'shiprocket.pickupExceptionReason': null } : {}),
       'shiprocket.lastSyncedAt': new Date(),
       updatedAt: new Date(),
     };

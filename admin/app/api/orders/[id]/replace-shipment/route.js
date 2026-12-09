@@ -71,9 +71,12 @@ export async function POST(request, { params }) {
       throw new Error(srOrderRes.message || 'Failed to obtain fresh shipment ID from Shiprocket');
     }
 
-    // 3. Auto-assign the best available Surface courier
-    console.log(`[Replace Shipment] Auto-assigning Surface courier for shipment ${newShipmentId}...`);
-    const awbRes = await assignShiprocketAWB(newShipmentId, null, order);
+    // 3. Auto-assign the cheapest available Surface courier using exact new Shiprocket order & volume/weight
+    console.log(`[Replace Shipment] Auto-assigning cheapest Surface courier for shipment ${newShipmentId}...`);
+    const awbRes = await assignShiprocketAWB(newShipmentId, null, {
+      ...order,
+      shiprocket: { orderId: newSrOrderId },
+    });
     const newAwbCode = awbRes.awbCode;
 
     // 4. Request courier pickup (today or next working day)
@@ -112,6 +115,12 @@ export async function POST(request, { params }) {
       courierCompanyId: awbRes.courierCompanyId,
       routingCode: awbRes.routingCode || null,
       rate: awbRes.rate || null,
+      freightCharge: awbRes.freightCharge || null,
+      codCharges: awbRes.codCharges || null,
+      chargeWeight: awbRes.chargeWeight || null,
+      volumetricWeight: awbRes.volumetricWeight || null,
+      dimensions: awbRes.dimensions || null,
+      etd: awbRes.etd || null,
       pickupToken: pickupRes.pickupToken || 'SCHEDULED',
       pickupScheduledDate: pickupRes.pickupScheduledDate || pickupDateStr,
       pickupDate: pickupRes.pickupScheduledDate || pickupDateStr,

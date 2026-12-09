@@ -2,24 +2,9 @@ import { NextResponse } from 'next/server';
 import { initDb } from '@/lib/mongodb';
 import { trackShiprocketOrder, getShiprocketRemittanceDetails, getShiprocketToken } from '@/lib/shiprocket';
 import { reconcilePendingOrderWithRazorpay } from '@/lib/order-confirmation';
+import { mapShiprocketStatus } from '@/lib/logistics-webhook';
 
 export const dynamic = 'force-dynamic';
-
-function mapShiprocketStatus(statusStr = '', statusId = null) {
-  const s = String(statusStr).toUpperCase();
-  const id = Number(statusId);
-
-  if (id === 7 || s.includes('DELIVERED')) return 'delivered';
-  if (id === 6 || id === 17 || id === 18 || s.includes('IN TRANSIT') || s.includes('SHIPPED') || s.includes('OUT FOR DELIVERY')) return 'in_transit';
-  if (
-    id === 3 || id === 4 || id === 19 || id === 20 || id === 35 || id === 42 ||
-    s.includes('PICKUP SCHEDULED') || s.includes('PICKED UP') || s.includes('PICKUP GENERATED') ||
-    s.includes('OUT FOR PICKUP') || s.includes('PICKUP EXCEPTION') || s.includes('MANIFEST')
-  ) return 'pickup_scheduled';
-  if (id === 8 || id === 9 || id === 13 || id === 14 || id === 15 || id === 16 || s.includes('RTO') || s.includes('RETURN')) return 'rto';
-  if (id === 5 || s.includes('CANCEL')) return 'cancelled';
-  return null;
-}
 
 export async function POST(request) {
   try {
@@ -77,21 +62,42 @@ export async function POST(request) {
       if (srRes.ok) {
         const srData = await srRes.json();
         const srOrders = Array.isArray(srData.data) ? srData.data : [];
+        // Pick only the latest active shipment per baseOrderId (prevents old NEW/replaced orders overwriting active AWBs)
+        const bestByOrderId = new Map();
         for (const sr of srOrders) {
           const rawChannel = sr.channel_order_id || '';
-          const baseOrderId = rawChannel.replace(/-R\d+$/, '').replace(/-[A-Z0-9]+$/, '').trim();
+          const baseOrderId = rawChannel.replace(/(?:-[A-Z0-9]+)+$/, '').trim();
           if (!baseOrderId) continue;
 
           const srStatus = (sr.status || '').toUpperCase();
           if (srStatus === 'CANCELED' || srStatus === 'CANCELLED') continue;
 
           const shipment = Array.isArray(sr.shipments) ? sr.shipments[0] : sr.shipments;
+          const awb = sr.awb_code || shipment?.awb || '';
+          const existing = bestByOrderId.get(baseOrderId);
+          if (!existing) {
+            bestByOrderId.set(baseOrderId, sr);
+          } else {
+            const exShipment = Array.isArray(existing.shipments) ? existing.shipments[0] : existing.shipments;
+            const exAwb = existing.awb_code || exShipment?.awb || '';
+            // Prefer order that has an AWB, or higher Shiprocket order ID
+            if ((!exAwb && awb) || (Boolean(exAwb) === Boolean(awb) && Number(sr.id) > Number(existing.id))) {
+              bestByOrderId.set(baseOrderId, sr);
+            }
+          }
+        }
+
+        for (const [baseOrderId, sr] of bestByOrderId.entries()) {
+          const rawChannel = sr.channel_order_id || '';
+          const srStatus = (sr.status || '').toUpperCase();
+          const shipment = Array.isArray(sr.shipments) ? sr.shipments[0] : sr.shipments;
           const awb = sr.awb_code || shipment?.awb;
           const courier = sr.courier_name || shipment?.courier;
           const statusId = sr.status_code || shipment?.status;
           const mapped = mapShiprocketStatus(srStatus, statusId);
+          const isPastPickup = ['in_transit', 'delivered', 'rto'].includes(mapped);
 
-          if (awb || mapped) {
+          if (awb || mapped || sr.id) {
             const setFields = {
               'shiprocket.orderId': sr.id,
               'shiprocket.status': srStatus,
@@ -100,8 +106,12 @@ export async function POST(request) {
               'shiprocket.lastSyncedAt': new Date(),
               updatedAt: new Date(),
             };
+            if (statusId) setFields['shiprocket.statusId'] = Number(statusId);
             if (shipment?.id) setFields['shiprocket.shipmentId'] = shipment.id;
-            if (awb) setFields['shiprocket.awbCode'] = awb;
+            if (awb) {
+              setFields['shiprocket.awbCode'] = awb;
+              setFields.trackingNumber = awb;
+            }
             if (courier) setFields['shiprocket.courierName'] = courier;
             if (shipment?.manifest_url) setFields['shiprocket.manifestUrl'] = shipment.manifest_url;
             if (shipment?.label_url) setFields['shiprocket.labelUrl'] = shipment.label_url;
@@ -115,8 +125,12 @@ export async function POST(request) {
             if (tokenNum) {
               setFields['shiprocket.pickupToken'] = tokenNum;
             }
-            if (sr.pickup_exception_reason) {
+            if (isPastPickup) {
+              setFields['shiprocket.pickupExceptionReason'] = null;
+            } else if (sr.pickup_exception_reason && srStatus.includes('EXCEPTION')) {
               setFields['shiprocket.pickupExceptionReason'] = sr.pickup_exception_reason;
+            } else if (!srStatus.includes('EXCEPTION') && srStatus.includes('PICKUP SCHEDULED')) {
+              setFields['shiprocket.pickupExceptionReason'] = null;
             }
             if (mapped) setFields.fulfillmentStatus = mapped;
 
@@ -172,7 +186,9 @@ export async function POST(request) {
           const edd = shipmentTrack.edd || trackingData.etd || '';
           const courierName = shipmentTrack.courier_name || '';
           const activities = trackingData.shipment_track_activities || [];
+          const latestScan = activities[0] || null;
           const mappedFulfillment = mapShiprocketStatus(rawStatus, statusId);
+          const isPastPickup = ['in_transit', 'delivered', 'rto'].includes(mappedFulfillment);
 
           const updateDoc = {
             'shiprocket.status': rawStatus,
@@ -185,6 +201,12 @@ export async function POST(request) {
           if (courierName) updateDoc['shiprocket.courierName'] = courierName;
           if (edd) updateDoc['shiprocket.edd'] = edd;
           if (activities.length) updateDoc['shiprocket.activities'] = activities;
+          if (latestScan?.location) updateDoc['shiprocket.currentHub'] = latestScan.location;
+          if (latestScan?.activity) updateDoc['shiprocket.latestActivity'] = latestScan.activity;
+          if (latestScan?.date) updateDoc['shiprocket.latestScanAt'] = latestScan.date;
+          if (isPastPickup) {
+            updateDoc['shiprocket.pickupExceptionReason'] = null;
+          }
           if (shipmentTrack.pickup_scheduled_date && !String(shipmentTrack.pickup_scheduled_date).startsWith('0000')) {
             updateDoc['shiprocket.pickupScheduledDate'] = shipmentTrack.pickup_scheduled_date;
             updateDoc['shiprocket.pickupDate'] = shipmentTrack.pickup_scheduled_date;
