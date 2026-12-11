@@ -37,7 +37,7 @@ export async function POST(request, context) {
     }
 
     // 1. Request pickup from Shiprocket Production
-    const pickupResult = await requestShiprocketPickup(shipmentId);
+    const pickupResult = await requestShiprocketPickup(shipmentId, null, srOrderId);
 
     // 2. Generate shipping label PDF link from Shiprocket Production
     const labelResult = await generateShiprocketLabel(shipmentId);
@@ -45,7 +45,7 @@ export async function POST(request, context) {
     // 2b. Generate pickup manifest PDF link from Shiprocket Production
     let manifestResult = null;
     try {
-      manifestResult = await generateShiprocketManifest(shipmentId);
+      manifestResult = await generateShiprocketManifest(shipmentId, srOrderId);
     } catch (mErr) {
       console.warn(`[Shiprocket Manifest] Warning for #${orderId}:`, mErr.message);
     }
@@ -83,8 +83,12 @@ export async function POST(request, context) {
       'shiprocket.pickupToken': pickupResult.pickupToken,
       'shiprocket.pickupScheduledDate': pickupResult.pickupScheduledDate,
       'shiprocket.pickupScheduledAt': new Date(),
-      'shiprocket.labelUrl': labelResult?.labelUrl || null,
-      'shiprocket.manifestUrl': manifestResult?.manifestUrl || null,
+      'shiprocket.pickupExceptionReason': null,
+      'shiprocket.labelUrl': labelResult?.labelUrl || order.shiprocket?.labelUrl || null,
+      'shiprocket.manifestUrl': manifestResult?.manifestUrl || order.shiprocket?.manifestUrl || null,
+      ...(order.shiprocket?.awbCode && !order.trackingNumber
+        ? { trackingNumber: order.shiprocket.awbCode }
+        : {}),
       updatedAt: new Date(),
     };
 

@@ -116,10 +116,23 @@ export async function POST(request) {
             if (shipment?.manifest_url) setFields['shiprocket.manifestUrl'] = shipment.manifest_url;
             if (shipment?.label_url) setFields['shiprocket.labelUrl'] = shipment.label_url;
             if (shipment?.pickup_id) setFields['shiprocket.pickupId'] = shipment.pickup_id;
-            const pickupSched = shipment?.pickup_scheduled_date || sr.pickup_scheduled_date || sr.pickup_booked_date;
-            if (pickupSched && !String(pickupSched).startsWith('0000')) {
-              setFields['shiprocket.pickupScheduledDate'] = pickupSched;
-              setFields['shiprocket.pickupDate'] = pickupSched;
+            const rawPickupSched = shipment?.pickup_scheduled_date || sr.pickup_scheduled_date || sr.pickup_booked_date;
+            if (rawPickupSched && !String(rawPickupSched).startsWith('0000')) {
+              const trimmedSched = String(rawPickupSched).trim();
+              let normalizedSched = trimmedSched;
+              if (/^\d{4}-\d{2}-\d{2}/.test(trimmedSched)) {
+                normalizedSched = trimmedSched.slice(0, 10);
+              } else {
+                const parsed = new Date(trimmedSched);
+                if (!Number.isNaN(parsed.getTime())) {
+                  const y = parsed.getFullYear();
+                  const m = String(parsed.getMonth() + 1).padStart(2, '0');
+                  const d = String(parsed.getDate()).padStart(2, '0');
+                  normalizedSched = `${y}-${m}-${d}`;
+                }
+              }
+              setFields['shiprocket.pickupScheduledDate'] = normalizedSched;
+              setFields['shiprocket.pickupDate'] = normalizedSched;
             }
             const tokenNum = shipment?.pickup_token_number || sr.pickup_token_number;
             if (tokenNum) {
@@ -129,7 +142,7 @@ export async function POST(request) {
               setFields['shiprocket.pickupExceptionReason'] = null;
             } else if (sr.pickup_exception_reason && srStatus.includes('EXCEPTION')) {
               setFields['shiprocket.pickupExceptionReason'] = sr.pickup_exception_reason;
-            } else if (!srStatus.includes('EXCEPTION') && srStatus.includes('PICKUP SCHEDULED')) {
+            } else if (!srStatus.includes('EXCEPTION') && (srStatus.includes('PICKUP SCHEDULED') || srStatus.includes('PICKUP GENERATED'))) {
               setFields['shiprocket.pickupExceptionReason'] = null;
             }
             if (mapped) setFields.fulfillmentStatus = mapped;

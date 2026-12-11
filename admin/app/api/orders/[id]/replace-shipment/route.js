@@ -83,7 +83,7 @@ export async function POST(request, { params }) {
     const pickupDateStr = new Date().toISOString().split('T')[0];
     let pickupRes = { pickupToken: 'SCHEDULED', pickupScheduledDate: pickupDateStr };
     try {
-      pickupRes = await requestShiprocketPickup(newShipmentId, pickupDateStr);
+      pickupRes = await requestShiprocketPickup(newShipmentId, pickupDateStr, newSrOrderId);
     } catch (pickupErr) {
       console.warn(`[Replace Shipment] Warning during pickup generation:`, pickupErr.message);
     }
@@ -99,7 +99,7 @@ export async function POST(request, { params }) {
 
     let manifestUrl = null;
     try {
-      const manifestRes = await generateShiprocketManifest(newShipmentId);
+      const manifestRes = await generateShiprocketManifest(newShipmentId, newSrOrderId);
       manifestUrl = manifestRes.manifestUrl || null;
     } catch (manifestErr) {
       console.warn(`[Replace Shipment] Manifest generation pending:`, manifestErr.message);

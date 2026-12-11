@@ -76,12 +76,12 @@ export async function POST(request, context) {
     }
 
     // 3. Request Pickup (today, or auto-fallback tomorrow)
-    const pickupResult = await requestShiprocketPickup(shipmentId);
+    const pickupResult = await requestShiprocketPickup(shipmentId, null, srOrderId);
 
     // 4. Generate Label PDF & Manifest PDF in parallel
     const [labelSettled, manifestSettled] = await Promise.allSettled([
       generateShiprocketLabel(shipmentId),
-      generateShiprocketManifest(shipmentId),
+      generateShiprocketManifest(shipmentId, srOrderId),
     ]);
 
     const labelUrl = labelSettled.status === 'fulfilled' ? labelSettled.value?.labelUrl || null : null;
