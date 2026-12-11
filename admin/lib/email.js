@@ -585,6 +585,55 @@ export async function sendShippingNotificationEmail(order, awbCode, courierName)
 }
 
 /**
+ * Send Order Cancellation Email
+ */
+export async function sendOrderCancelledEmail(order) {
+  if (!order || !order.customer?.email) return null;
+
+  const orderId = order.orderId;
+  const to = order.customer.email;
+  if (isReservedTestEmail(to)) {
+    console.log(`[Email Service] Mock mode: Skipped sending cancellation email to test domain ${to}`);
+    return { messageId: `mock_${Date.now()}` };
+  }
+  const name = order.customer.name || 'Valued Customer';
+  const itemNames = (order.items || []).map((it) => `${it.name || 'Footwear'}${it.size ? ` (${it.size})` : ''}`).join(', ');
+  const advancePaid = Number(order.payment?.advancePaid || 0);
+  const refundNote = advancePaid > 0 || order.payment?.status === 'PAID'
+    ? 'Any online payment made for this order will be refunded to your original payment method.'
+    : 'No online advance payment will be charged.';
+
+  const mailOptions = {
+    from: DEFAULT_FROM,
+    to,
+    subject: `Order Cancelled: #${orderId} — Sonu Shoe`,
+    html: `
+      <div style="max-width: 500px; margin: 0 auto; font-family: 'Helvetica Now Text', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #111111; padding: 28px 16px; background: #ffffff;">
+        <img src="https://manage.sonushoe.in/Logo/sonu-shoes-email-logo.png" alt="SONU Shoes" style="height: 28px; width: auto; max-width: 120px; display: block; border: 0; margin-bottom: 20px;" />
+        <h1 style="font-size: 22px; font-weight: 500; color: #111111; margin: 0 0 8px;">Order Cancelled</h1>
+        <p style="font-size: 13.5px; color: #707072; margin: 0 0 18px;">Order ID: #${orderId}</p>
+        <p style="font-size: 14px; color: #333333; line-height: 1.6; margin: 0 0 16px;">
+          Hi ${name}, your order <strong>#${orderId}</strong>${itemNames ? ` (${itemNames})` : ''} has been cancelled and will not be dispatched.
+        </p>
+        <p style="font-size: 14px; color: #333333; line-height: 1.6; margin: 0 0 20px;">
+          ${refundNote}
+        </p>
+        <p style="font-size: 12.5px; color: #707072; line-height: 1.5; margin: 0;">
+          If you have any questions, please reach out to support@sonushoe.in.
+        </p>
+      </div>
+    `,
+  };
+
+  try {
+    return await transporter.sendMail(mailOptions);
+  } catch (err) {
+    console.error('[Email Service] Failed to send order cancellation email:', err);
+    return null;
+  }
+}
+
+/**
  * Send Generic Order Status Update Email
  */
 export async function sendOrderStatusEmail(order, template = 'ORDER_CONFIRMED') {

@@ -424,7 +424,9 @@ export async function GET(request) {
       return NextResponse.json({ success: true, order, recovered: reconciled.reconciled });
     }
 
-    const filter = {};
+    const filter = {
+      'payment.status': { $nin: ['PENDING_PAYMENT', 'PAYMENT_FAILED', 'VERIFICATION_FAILED'] },
+    };
     if (email) filter['customer.email'] = email.toLowerCase().trim();
     if (mobile) filter['customer.mobile'] = mobile.trim();
 

@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { initDb } from '@/lib/mongodb';
 import { createShiprocketOrder, cancelShiprocketOrder } from '@/lib/shiprocket';
 import { sendMockWhatsAppMessage } from '@/lib/whatsapp';
+import { sendOrderCancelledEmail } from '@/lib/email';
 
 export const dynamic = 'force-dynamic';
 
@@ -183,7 +184,7 @@ export async function PATCH(request) {
     if (fulfillmentStatus !== undefined) {
       updateFields.fulfillmentStatus = fulfillmentStatus;
 
-      // If cancelling an order that was registered on Shiprocket, cancel it with Shiprocket Production API
+      // If cancelling an order that was registered on Shiprocket, cancel it with Shiprocket Production API and notify customer
       if (fulfillmentStatus === 'cancelled') {
         const existingOrder = await db.collection('orders').findOne({ orderId });
         const srOrderId = existingOrder?.shiprocket?.orderId;
@@ -195,7 +196,13 @@ export async function PATCH(request) {
             console.warn(`[Shiprocket Cancellation Warning for ${orderId}]:`, cErr.message);
           }
         }
+        updateFields.status = 'CANCELLED';
         updateFields['cancelledAt'] = new Date();
+        if (existingOrder?.customer?.email && existingOrder?.fulfillmentStatus !== 'cancelled') {
+          sendOrderCancelledEmail(existingOrder).catch((e) =>
+            console.warn(`[Cancel Email Warning for ${orderId}]:`, e.message)
+          );
+        }
       } else if (fulfillmentStatus === 'new') {
         // If restoring a previously cancelled order, reset Shiprocket tracking state so a fresh shipment/AWB is generated
         const existingOrder = await db.collection('orders').findOne({ orderId });
